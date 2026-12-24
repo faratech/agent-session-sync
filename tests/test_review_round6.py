@@ -198,13 +198,12 @@ class SubagentRolloutsReadOneRecord(Workspace):
                 self.assertEqual((session.native_id, session.workspace, session.events),
                                  (expected.native_id, expected.workspace, []))
 
-    def test_a_compressed_subagent_rollout_that_cannot_be_streamed_is_read_in_full(self):
+    def test_a_compressed_subagent_rollout_without_a_python_decoder(self):
         path = compress(self.subagent()[0])
         ref, adapter = SessionRef(IDS["codex"], str(path)), self.adapters["codex"]
         with mock.patch.dict(sys.modules, {"compression": None, "compression.zstd": None, "zstandard": None}):
-            if io_module.find_program("zstd"):  # the command decodes whole files only
-                self.assertIsNone(adapter.subagent(ref))
-                self.assertEqual(adapter.read(ref).events, [])
+            if io_module.find_program("zstd"):  # the command is stopped after the first record
+                self.assertEqual((adapter.subagent(ref).native_id, adapter.read(ref).events), (IDS["codex"], []))
         path.write_bytes(path.read_bytes()[:40])
         self.assertIsNone(adapter.subagent(ref))
         with self.assertRaisesRegex(SyncError, "cannot decompress"):

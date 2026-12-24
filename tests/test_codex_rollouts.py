@@ -225,6 +225,31 @@ class RevertedThreads(CodexThreads):
             self.assertTrue(engine.sync(source="codex", days=None))
         self.assertEqual(engine.errors, [])
 
+    def test_the_size_of_a_chain_counts_what_can_be_read(self):
+        first = self.rollout(THREAD, ("Build the parser.", "Built."), ("Now drop the table.", "Dropped."))
+        second = self.rollout(THREAD, ("Now keep the table.", "Kept."), rollout=REVERTED, base=position(first, "Now drop"), hour=12)
+        fork = self.rollout(FORK, ("Elsewhere.", "Yes."), base=position(second), hour=13)
+        size = second.stat().st_size
+        whole = size + position(first, "Now drop")["end_byte_offset"]
+        self.assertEqual(self.codex.inherited_size(str(fork)), whole)
+        if find_program("zstd"):
+            compress(second)
+            with mock.patch.dict(sys.modules, {"compression": None, "compression.zstd": None, "zstandard": None}):
+                self.assertEqual(self.codex.inherited_size(str(fork)), whole)
+        first.unlink()  # its turns are not in the handoff either
+        self.assertEqual(self.codex.inherited_size(str(fork)), size)
+
+    def test_the_folders_are_walked_once_for_all_rollouts_being_written(self):
+        first = self.rollout(THREAD, ("Build the parser.", "Built."))
+        for number, thread in enumerate((FORK, SECOND)):
+            self.rollout(thread, ("Go on.", "Gone."), base=position(first), hour=12 + number)
+        self.rollout("20000000-0000-7000-8000-000000000009", base=position(first), hour=15, source={"subagent": {}})
+        engine = self.engine()
+        engine.scan(harness="codex", days=None)
+        with mock.patch.object(self.codex, "copies", wraps=self.codex.copies) as copies:
+            engine.scan(harness="codex", days=None)
+        self.assertEqual(copies.call_count, 1)
+
     def test_copies_of_one_rollout_are_still_reported(self):
         _, second = self.reverted()
         copy = second.with_name("rollout-copy-" + second.name[-79:])  # <thread>_<rollout>.jsonl, no time
@@ -232,6 +257,75 @@ class RevertedThreads(CodexThreads):
         self.assertEqual({ref.path for ref in self.codex.discover()}, {str(second), str(copy)})
         session, = self.engine().scan(harness="codex", days=None)
         self.assertIn("also stored at", session.issues[0])
+
+
+class MissingHistory(CodexThreads):
+    """What a sync keeps of a thread while the rollouts it continues cannot be read."""
+
+    def setUp(self):
+        super().setUp()
+        self.first = self.rollout(THREAD, ("One.", "1."), ("Cut.", "c"))
+        self.second = self.rollout(SECOND, ("Two.", "2."), ("Cut.", "c"), base=position(self.first, "Cut."), hour=12)
+        self.fork = self.rollout(FORK, ("Three.", "3."), base=position(self.second, "Cut."), hour=13)
+        self.live = self.engine()
+
+    def prompts(self):
+        """The fork's prompts as a sync sees them."""
+        session = next(s for s in self.live.scan(harness="codex", days=None) if s.native_id == FORK)
+        return "".join(e.text for e in session.events if e.kind == "user")
+
+    def test_an_older_gap_does_not_bring_back_the_parse_before_a_nearer_one_was_closed(self):
+        self.first.unlink()
+        away = self.base / "away"
+        self.second.rename(away)
+        self.assertEqual([self.prompts() for _ in range(3)], ["Three."] * 3)
+        away.rename(self.second)
+        self.assertEqual([self.prompts() for _ in range(4)], ["Two.Three."] * 4)
+
+    def test_choosing_a_thread_by_id_does_not_replace_its_complete_parse(self):
+        self.assertEqual(self.prompts(), "One.Two.Three.")
+        self.first.unlink()
+        self.assertEqual(len(self.live.select(FORK).events), 4)
+        self.assertEqual([self.prompts() for _ in range(3)], ["One.Two.Three."] * 3)
+
+    def test_history_that_becomes_readable_is_noticed(self):
+        allowed, access, opened = [False], os.access, open
+        def reading(path, *args, **kwargs):
+            if str(path) == str(self.second) and not allowed[0]:
+                raise PermissionError(13, "Permission denied")
+            return opened(path, *args, **kwargs)
+        with mock.patch.object(adapters_module, "open", reading, create=True), \
+             mock.patch.object(adapters_module.os, "access", lambda path, mode: allowed[0] if str(path) == str(self.second) else access(path, mode)):
+            self.assertEqual([self.prompts() for _ in range(3)], ["Three."] * 3)
+            allowed[0] = True
+            self.assertEqual([self.prompts() for _ in range(3)], ["One.Two.Three."] * 3)
+
+    def test_a_decoder_that_failed_is_tried_again_the_next_day(self):
+        with mock.patch.object(self.codex, "read_prefix", side_effect=OSError("no memory")):
+            self.assertEqual([self.prompts() for _ in range(3)], ["Three."] * 3)
+        self.assertEqual(self.prompts(), "Three.")
+        now = time.time()
+        with mock.patch.object(adapters_module.time, "time", lambda: now + 86400):
+            self.assertEqual(self.prompts(), "One.Two.Three.")
+        self.assertEqual(self.prompts(), "One.Two.Three.")
+
+    def test_a_thread_that_is_gone_is_forgotten(self):
+        self.first.unlink()
+        self.prompts()
+        self.assertEqual(set(self.live.store.missing_rollouts()), {"codex:default:" + t for t in (SECOND, FORK)})
+        self.fork.unlink()
+        self.live.scan(harness="codex", days=None)
+        self.assertEqual(set(self.live.store.missing_rollouts()), {"codex:default:" + SECOND})
+
+    @unittest.skipUnless(find_program("zstd"), "needs a zstd encoder")
+    def test_a_thread_compressed_while_it_is_scanned_is_still_read(self):
+        self.first.unlink()
+        self.prompts()
+        found = list(self.codex.discover())
+        compress(self.fork)
+        with mock.patch.object(self.codex, "discover", lambda: found):
+            self.assertEqual(self.prompts(), "Two.Three.")
+        self.assertEqual(self.live.errors, [])
 
 
 class ForkedImports(CodexThreads):
@@ -306,7 +400,26 @@ class ForkedV1Imports(CodexThreads):
                 session = next(s for s in engine.scan(harness="codex", days=None) if s.source_path == str(path))
                 self.assertEqual([e.text for e in session.events if e.kind == "user"], ["Build the parser.", "Kept.", "Edited."])
                 self.assertEqual(session.parent, "legacy:" + str(self.paths["claude"]))
+        # Archived or deleted, the import no longer has its registered path. The fork's own turns stay.
+        fork = next((self.codex.home / "sessions").rglob("*{}.jsonl".format(FORK)))
+        archived = self.codex.home / "archived_sessions" / written.name
+        archived.parent.mkdir()
+        original = written.read_bytes()
+        written.rename(archived)
+        def forked():
+            session = next(s for s in engine.scan(harness="codex", days=None) if s.source_path == str(fork))
+            return [e.text for e in session.events if e.kind == "user"], session.parent
+        self.assertEqual(forked(), (["Build the parser.", "Kept.", "Edited."], "legacy:" + str(self.paths["claude"])))
+        archived.unlink()
+        with fork.open("a", encoding="utf-8") as stream:
+            stream.writelines(json.dumps(r) + "\n" for r in turn("Again.", "Done.", 900))
+        self.assertEqual(forked()[0], ["Edited.", "Again."])
+        written.write_bytes(original)
         idle = self.rollout(SECOND, base=base, hour=13, **v1)  # no turn of its own: the thread it was forked from has it all
+        self.assertNotIn(str(idle), [s.source_path for s in engine.scan(harness="codex", days=None)])
+        with idle.open("a", encoding="utf-8") as stream:  # nor is context Codex adds a turn of its own
+            stream.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "<environment_context>\n</environment_context>"}]}}) + "\n")
         self.assertNotIn(str(idle), [s.source_path for s in engine.scan(harness="codex", days=None)])
 
 
@@ -358,6 +471,9 @@ class AttachedMedia(CodexThreads):
         expected = [("user", "What is this?\nAnd why?"), ("attachment", "data:image/png;base64,AAA1")]
         self.assertEqual(self.events([first] + image(1) + [second], None, older), expected)
         self.assertEqual(self.events([first, second], None, dict(older, local_images=[])), expected[:1])
+        omitted = {"type": "input_text", "text": "image content omitted because it could not be processed"}
+        self.assertEqual(self.events([first, omitted, second], None, older), [("user", "What is this?And why?")])
+        self.assertEqual(self.events([first, {"type": "input_text", "text": None}, second], None, older), expected[:1])
 
     def test_label_text_the_user_typed_is_kept(self):
         for value in ("</image>", "<image>", "<image name=x>", "Close it with\n</image>"):

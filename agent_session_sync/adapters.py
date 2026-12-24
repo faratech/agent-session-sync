@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .discovery import Installation
 from .io import (MAX_TRANSCRIPT_BYTES, SyncError, appended_matches, read_records, read_zstd, read_zstd_head, digest,
-                 json_bytes, loads, workspace_path, zstd_available, zstd_content_size)
+                 json_bytes, loads, workspace_path, zstd_available, zstd_content_size, zstd_first_line)
 from .model import Event, Session, MARKER, identity, timestamp
 
 WORKSPACE_UNKNOWN = "workspace unknown; supply workspace_map or capture a hook notification"
@@ -38,7 +38,7 @@ def text(value):
         return "\n".join(part for part in (text(item) for item in value if isinstance(item, (str, dict))) if part)
     if isinstance(value, dict):
         if value.get("type", value.get("kind")) in ("text", "input_text", "output_text"):
-            return value.get("text", "")
+            return value.get("text") or ""
         return text(value.get("content", ""))
     return ""
 
@@ -199,12 +199,14 @@ def without_media_labels(content):
 
 
 def typed_among(content, prompt):
-    """Whether prompt is what a message's text blocks say once some of them (notes) are left out."""
+    """Whether prompt is what a message's text blocks say once some of them (notes) are left out.
+    The older user_message records join the texts without a line break."""
+    rest = {prompt}
     for value in map(text, content if isinstance(content, list) else ()):
-        if value == prompt:
+        if value in rest:
             return True
-        if value and prompt.startswith(value + "\n"):
-            prompt = prompt[len(value) + 1:]
+        if value:
+            rest |= {r[len(value) + skip:] for r in rest for skip in (0, 1) if r.startswith(value + "\n" * skip)}
     return False
 
 
@@ -245,15 +247,17 @@ class Codex(Adapter):
 
     @staticmethod
     def copies_state(paths):
-        """What decides whether a rollout can be read: its files and whether there is a zstd decoder."""
+        """What decides whether a rollout can be read: its files and whether there is a zstd decoder.
+        A failure that leaves no trace in them (no memory to decode one) is tried again once a day."""
         found = [zstd_available()]
         for path in sorted({p for plain in paths for p in (plain, plain + ".zst")}):
             try:
                 stat = os.stat(path)
-                found.append([path, stat.st_size, stat.st_mtime_ns])
+                # Becoming readable again changes neither its size nor its time of modification.
+                found.append([path, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, os.access(path, os.R_OK)])
             except OSError:
                 continue
-        return digest(json_bytes(found))
+        return digest(json_bytes(found + [int(time.time() // 86400)] if len(found) > 1 else found))
 
     def discover(self):
         rollouts, plain, newest = list(self.rollouts("sessions")), set(), {}
@@ -288,27 +292,30 @@ class Codex(Adapter):
         size = ref.path.endswith(".zst") and zstd_content_size(ref.path) or Path(ref.path).stat().st_size
         inherited, provenance, missing, found = self.inherited(
             meta["history_base"], (name.group(2) or name.group(1)) if name else meta.get("id"), MAX_TRANSCRIPT_BYTES - size)
-        if provenance and not head.get("agent_session_sync") and (
-                not provenance.get("legacy_import") or any((r.get("payload") or {}).get("role") == "user" for r in rest)):
+        if missing and not provenance and self.is_v1_import(meta):
+            provenance = {"legacy_import": True, "target": ""}  # it copied the instructions of the import that is gone
+        if provenance and not head.get("agent_session_sync") and (not provenance.get("legacy_import") or self.prompts(rest)):
             # A fork or revert of an import is still that import, continued. One of a v1 import says so
-            # only with turns of its own: its source and its parent hold the rest.
+            # only with prompts of its own: its source and its parent hold the rest.
             head = dict(head, agent_session_sync=provenance)
         if missing:
             head = dict(head, missing_rollout=missing)
         return [head] + inherited + rest, issues + found, source_sha
 
-    def inherited_size(self, path):
-        """Decoded bytes of the rollouts the one at path continues, from their first records alone."""
-        total, seen, copies, meta = 0, set(), None, self.first_meta(path)
+    def inherited_size(self, path, copies=None):
+        """Decoded bytes of the rollouts the one at path continues, from their first records alone.
+        copies: called for self.copies(), which walks every folder, once it is needed."""
+        total, seen, meta = 0, set(), self.first_meta(path)
+        if meta and self.is_subagent(meta):
+            return 0  # only its first record is read
         while meta and isinstance(meta.get("history_base"), dict) and len(seen) <= MAX_ANCESTORS:
             rollout, end = meta["history_base"].get("thread_id"), meta["history_base"].get("end_byte_offset")
             if not isinstance(rollout, str) or rollout in seen or type(end) is not int or end <= 0:
                 break
             seen.add(rollout)
-            total += end
-            copies = self.copies() if copies is None else copies
-            metas = (self.first_meta(p) for plain in copies.get(rollout, []) for p in (plain, plain + ".zst"))
+            metas = (self.first_meta(p) for plain in (copies or self.copies)().get(rollout, []) for p in (plain, plain + ".zst"))
             meta = next((m for m in metas if m), None)
+            total += end if meta else 0
         return total
 
     def inherited(self, base, own, budget):
@@ -385,8 +392,11 @@ class Codex(Adapter):
     def first_record(path):
         """A rollout's first record, reading little beyond it; None when it cannot be read."""
         try:
-            with open(path, "rb") as handle:
-                line = (read_zstd_head(path, handle, 4 << 20, line=True) or b"") if path.endswith(".zst") else handle.readline(4 << 20)
+            if path.endswith(".zst"):
+                line = zstd_first_line(path, 4 << 20)
+            else:
+                with open(path, "rb") as handle:
+                    line = handle.readline(4 << 20)
             return loads(line) if line.endswith(b"\n") else None
         except (OSError, ValueError, SyncError):
             return None
@@ -411,6 +421,22 @@ class Codex(Adapter):
         session.source_path = str(Path(ref.path).absolute())
         return session
 
+    @staticmethod
+    def prompts(records):
+        """(typed text, whether an image or audio clip was attached) of each prompt."""
+        prompts = []
+        for record in records:
+            payload = (record.get("payload") or {}) if record.get("type") == "event_msg" else {}
+            item = payload.get("item")
+            if payload.get("type") == "user_message":
+                prompts.append((payload.get("message", ""), any(payload.get(k) for k in ("images", "audio", "local_images", "local_audio"))))
+            elif payload.get("type") == "item_completed" and isinstance(item, dict) and item.get("type") == "UserMessage":
+                # Newer builds record typed prompts as completed UserMessage items instead.
+                parts = item.get("content")
+                prompts.append((text(parts), isinstance(parts, list) and any(
+                    isinstance(part, dict) and part.get("type") in ("image", "audio", "local_image", "local_audio") for part in parts)))
+        return prompts
+
     def parse(self, records, ref):
         if not records:
             # A rollout is created before its first record; it holds no session yet.
@@ -429,17 +455,7 @@ class Codex(Adapter):
         session.missing_rollout = next((r["missing_rollout"] for r in records if r.get("missing_rollout")), "")  # transient, see load
         if self.is_subagent(meta):
             return session
-        prompts = []  # (typed text, whether an image or audio clip was attached)
-        for record in records:
-            payload = (record.get("payload") or {}) if record.get("type") == "event_msg" else {}
-            item = payload.get("item")
-            if payload.get("type") == "user_message":
-                prompts.append((payload.get("message", ""), any(payload.get(k) for k in ("images", "audio", "local_images", "local_audio"))))
-            elif payload.get("type") == "item_completed" and isinstance(item, dict) and item.get("type") == "UserMessage":
-                # Newer builds record typed prompts as completed UserMessage items instead.
-                parts = item.get("content")
-                prompts.append((text(parts), isinstance(parts, list) and any(
-                    isinstance(part, dict) and part.get("type") in ("image", "audio", "local_image", "local_audio") for part in parts)))
+        prompts = self.prompts(records)
         turns = []  # where each typed prompt's events start
         for record in records:
             payload = record.get("payload") or {}

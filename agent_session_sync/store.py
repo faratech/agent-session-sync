@@ -540,6 +540,12 @@ class Store:
         matches = self._legacy_target_aliases.get(normalized_workspace(path), [])
         return matches[0] if len(matches) == 1 else None
 
+    def legacy_import_named(self, path):
+        """The registered target with this file name: Codex keeps it when it archives a rollout elsewhere."""
+        rows = [row for row in self.db.execute("SELECT * FROM legacy_targets")
+                if os.path.basename(plain_path(row["target"])) == os.path.basename(plain_path(path))]
+        return rows[0] if len(rows) == 1 else None
+
     def missing_rollouts(self):
         """Source key: the rollout its history continues that could not be read (see Engine.scan)."""
         return {key[len("missing:"):]: rollout for key, rollout in self.db.execute(

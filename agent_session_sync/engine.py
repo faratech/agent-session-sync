@@ -1,5 +1,6 @@
 """Harness-independent discovery, branching, transfer planning, and application."""
 import copy
+import functools
 import hashlib
 import json
 import os
@@ -52,12 +53,12 @@ def hot(stat, now=None):
     return large(stat) and (time.time() if now is None else now) - stat.st_mtime < HOT_SECONDS
 
 
-def whole(adapter, path, stat):
+def whole(adapter, path, stat, copies=None):
     """stat, with the size of the whole conversation for a transcript still being written: a small
     Codex rollout can continue a large one, and each snapshot of it holds all of that history."""
     if not stat or large(stat) or not isinstance(adapter, Codex) or time.time() - stat.st_mtime >= QUIET_SECONDS:
         return stat
-    return SimpleNamespace(st_size=stat.st_size + adapter.inherited_size(path), st_mtime=stat.st_mtime)
+    return SimpleNamespace(st_size=stat.st_size + adapter.inherited_size(path, copies), st_mtime=stat.st_mtime)
 
 
 def compressed_from(previous, path, stamp):
@@ -240,6 +241,8 @@ class Engine:
         self.parents = {}
         # Codex import targets and the digests written there (see compressed_original).
         self.written = None
+        # Codex endpoint: where the last scan found each rollout (see rollout_copies).
+        self.rollouts = {}
         # Sources the last scan for a sync found nothing to hand off in: (key, path, stamp).
         self.skips = []
 
@@ -323,7 +326,14 @@ class Engine:
                                            if builtin else adapter.options]))
                 workspaces = adapter.workspaces() if isinstance(adapter, Antigravity) else None
                 missing = self.store.missing_rollouts() if isinstance(adapter, Codex) else {}
-                copies = adapter.copies() if missing else {}
+                self.rollouts.pop(endpoint, None)
+                copies = functools.partial(self.rollout_copies, endpoint)
+                if selector is None:
+                    listed = {source_key(adapter, ref) for ref in refs}
+                    prefix = "{}:{}:".format(adapter.installation.harness, adapter.installation.profile)
+                    for key in [key for key in missing if key.startswith(prefix) and key not in listed]:
+                        self.store.note_missing_rollout(key, "")  # the thread is gone
+                        del missing[key]
             except OSError as exc:
                 self.errors.append("{}: {}".format(endpoint, exc))
                 continue
@@ -341,8 +351,8 @@ class Engine:
                              [] if workspaces is None else [workspaces.get(ref.native_id, "")]] if st else None
                     key = source_key(adapter, ref)
                     if st and key in missing:
-                        stamp[3] = [adapter.copies_state(copies.get(missing[key], []))]
-                    extent = whole(adapter, ref.path, st)
+                        stamp[3] = [missing[key], adapter.copies_state(copies().get(missing[key], []))]
+                    extent = whole(adapter, ref.path, st, copies)
                     considered = self.throttled(key, extent, defer[0]) if defer and key not in defer[1] else None
                     if considered:
                         # Its conversation time (not the file's), so it competes for context slots like the rest.
@@ -392,9 +402,9 @@ class Engine:
                     # before the read; only then is the parse kept.
                     gone = "" if cached or not st else getattr(session, "missing_rollout", "")
                     unsettled = bool(gone) and gone != missing.get(key)
-                    if unsettled:
+                    if unsettled and not force:  # a forced read must not replace a complete parse
                         self.store.note_missing_rollout(key, gone)
-                    elif not cached and not gone and key in missing:
+                    elif st and not cached and not gone and key in missing:
                         self.store.note_missing_rollout(key, "")
                         stamp[3] = []
                     if not cached and (hot(extent) and session.events or unsettled):
@@ -464,6 +474,12 @@ class Engine:
             if type(adapter) is BUILTINS.get(adapter.installation.harness):
                 raise
             raise SyncError("{}: {}".format(type(exc).__name__, exc))
+
+    def rollout_copies(self, endpoint):
+        """Codex.copies(), which walks every folder, at most once for a scan and what follows it."""
+        if endpoint not in self.rollouts:
+            self.rollouts[endpoint] = self.adapters[endpoint].copies()
+        return self.rollouts[endpoint]
 
     def compressed_original(self, ref):
         """The ref to read for a Codex rollout that exists both plain and compressed.
@@ -537,7 +553,8 @@ class Engine:
             session.provenance = dict(provenance, lineage_normalized=True)
         if not provenance.get("transfer_id") or provenance.get("legacy_import"):
             # Legacy generated targets have no v2 provenance. Registry ownership is authoritative.
-            row = self.store.legacy_import_target(provenance.get("target") or session.source_path)
+            row = self.store.legacy_import_target(provenance.get("target") or session.source_path) or (
+                self.store.legacy_import_named(provenance["target"]) if provenance.get("target") else None)
             if row:
                 if session.source_sha == row["written_sha"]:
                     return None
@@ -547,9 +564,9 @@ class Engine:
                     session.provenance = dict(provenance, lineage_normalized=True)
                 session.parent = "legacy:" + row["source_path"]
                 session.issues.append("continued legacy import preserved as a separate branch")
-            elif provenance.get("legacy_import"):
+            elif provenance.get("legacy_import") and "target" not in provenance:
                 return None
-            return session
+            return session  # with a target, a thread with prompts of its own that continues an import
         transfer = self.store.transfer(provenance.get("transfer_id", ""))
         if provenance.get("context") and not transfer:
             # A quoted marker alone is not proof that ordinary messages were imported.
@@ -1052,7 +1069,8 @@ class Engine:
                     stat = Path(session.source_path).stat()
                 except OSError:
                     stat = None
-                large_stat = stat if large(whole(self.adapters.get(source_endpoint), session.source_path, stat)) else None
+                large_stat = stat if large(whole(self.adapters.get(source_endpoint), session.source_path, stat,
+                                                functools.partial(self.rollout_copies, source_endpoint))) else None
             try:
                 revision = session.revision if summarized else self.revision_of(session)
                 workspace_key = normalized_workspace(session.workspace)
