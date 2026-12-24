@@ -88,6 +88,13 @@ class QueuedSyncsNamingNothing(CliWorkspace):
         command = popen.call_args[0][0]
         self.assertEqual(command[command.index("sync"):], ["sync", "--quiet", "--queued"])
 
+    def test_a_report_nobody_reads_still_hands_on_queued_requests(self):
+        add_pending(self.state, {"project": str(self.project), "hook": None})
+        with mock.patch.object(cli.subprocess, "Popen") as popen, mock.patch.object(cli, "emit", side_effect=BrokenPipeError()):
+            self.assertEqual(self.cli("prune")[0], 1)
+        command = popen.call_args[0][0]
+        self.assertEqual(command[command.index("sync"):], ["sync", "--quiet", "--queued"])
+
     def test_a_request_still_being_written_is_invisible(self):
         folder = self.state / "pending"
         folder.mkdir(parents=True)

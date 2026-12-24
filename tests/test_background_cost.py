@@ -49,6 +49,8 @@ class LargeSourceInterval(Workspace):
                     self.assertFalse(self.synced(engine))
                     self.assertTrue(any(source == "codex" for source, _, _ in engine.deferred_sources))
             self.written(engine_module.QUIET_SECONDS + 60)
+            engine.store.db.execute("DELETE FROM metadata WHERE key LIKE 'considered:%'")
+            engine.store.db.commit()
             self.assertTrue(self.synced(engine), "the finished session is handed off")
             self.grow("Back at work.")
             self.assertFalse(self.synced(engine), "that pass counts too")
@@ -185,6 +187,34 @@ class Logs(CliWorkspace):
         self.assertNotIn(path.name, errors)
         with mock.patch.object(cli.time, "time", return_value=time.time() + cli.REPORT_AGAIN_SECONDS + 1):
             self.assertIn(path.name, self.cli("sync", "--quiet", "--days", "100000")[2])
+
+    def test_a_sync_without_a_stderr_leaves_the_error_to_one_that_has_the_log(self):
+        """The Windows scheduled task runs under pythonw.exe, where sys.stderr is None."""
+        path = self.paths["codex"]
+        path.write_text(path.read_text(encoding="utf-8").replace("\n", "\nnot a record\n", 1), encoding="utf-8")
+        self.write_config({"retention_days": 0})
+        with mock.patch.object(cli, "discover", return_value=self.installations), mock.patch("sys.stdout", None), mock.patch("sys.stderr", None):
+            self.assertEqual(cli.main(["--state-dir", str(self.state), "--config", str(self.config), "sync", "--quiet"]), 1)
+        self.assertIn(path.name, self.cli("sync", "--quiet")[2])
+
+    def test_a_sync_appends_to_its_log_after_a_trim_whatever_handle_it_inherited(self):
+        """Append mode belongs to the process that opened the log on Windows, not to its child."""
+        self.state.mkdir()
+        log = self.state / "sync.log"
+        log.write_bytes(b"old line\n" * (cli.LOG_CAP // 9 + 100))
+        path = self.paths["codex"]
+        path.write_text(path.read_text(encoding="utf-8").replace("\n", "\nnot a record\n", 1), encoding="utf-8")
+        with log.open("r+b") as inherited:
+            inherited.seek(0, os.SEEK_END)
+            status = subprocess.run([sys.executable, str(Path(cli.__file__).resolve().parent.parent / "agent-session-sync.py"), "--state-dir", str(self.state),
+                                     "--config", str(self.config), "sync", "--quiet"],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=inherited, timeout=120).returncode
+        data = log.read_bytes()
+        self.assertEqual(status, 1)
+        self.assertNotIn(b"\0", data)
+        self.assertLessEqual(len(data), cli.LOG_TAIL + 4096)
+        self.assertTrue(data.startswith(b"old line\n"))
+        self.assertIn(path.name.encode("ascii"), data[data.rindex(b"old line\n"):])
 
 
 if __name__ == "__main__":

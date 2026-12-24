@@ -207,7 +207,10 @@ class StateReviewTests(Workspace):
     def test_external_protocol_json_is_decoded_from_bytes_and_rejects_boolean_versions(self):
         adapter = CommandAdapter(Installation("external", "default", str(self.base)), {"command": ["fixture"]})
         for data, valid in ((b'\xef\xbb\xbf{"protocol_version":1,"text":"\xe7\x95\x8c"}', True), (b'{"protocol_version":true}', False)):
-            with self.subTest(valid=valid), mock.patch("agent_session_sync.adapters.subprocess.run", return_value=subprocess.CompletedProcess([], 0, data, b"")) as run:
+            def answer(command, **options):
+                options["stdout"].write(data)  # a file: Windows waits for every holder of a pipe
+                return subprocess.CompletedProcess(command, 0)
+            with self.subTest(valid=valid), mock.patch("agent_session_sync.adapters.subprocess.run", side_effect=answer) as run:
                 if valid:
                     self.assertEqual(adapter.request("list")["text"], "界")
                 else:

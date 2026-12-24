@@ -84,16 +84,47 @@ class FailingPlugins(ExternalWorkspace):
         self.assertIn("no such service", printed)
         self.assertTrue(any((self.state / "handoffs").iterdir()), "the built-in harnesses were synced")
 
+    def test_a_plugin_whose_factory_returns_nothing_is_left_out(self):
+        entries = mock.Mock(select=lambda group: [self.entry("empty", lambda config: None)])
+        with mock.patch("importlib.metadata.entry_points", return_value=entries):
+            errors = []
+            self.assertEqual(set(get_adapters(self.installations, {"plugins": ["empty"]}, errors)), set(self.adapters))
+        self.assertEqual(errors, ["plugin empty not loaded: SyncError: its factory returned no adapter"])
+
+    def test_a_missing_plugin_fails_a_sync_and_is_named_beside_other_output(self):
+        self.write_config({"plugins": ["absent"]})
+        entries = mock.Mock(select=lambda group: [])
+        with mock.patch("importlib.metadata.entry_points", return_value=entries):
+            status, output, printed = self.cli("list", "--days", "100000", "--json")
+            self.assertEqual((status, len(json.loads(output))), (0, len(self.adapters)))
+            self.assertIn("plugin absent is enabled but not installed", printed)
+            status, output, _ = self.cli("sync", "--days", "100000", "--json")
+        self.assertEqual(status, 1)
+        self.assertIn("plugin absent is enabled but not installed", json.loads(output)["errors"])
+
+    def test_a_plugin_that_cannot_launch_fails_only_its_own_handoffs(self):
+        class Plugin(FileAdapter):
+            def launch(self, context_path):
+                raise RuntimeError("no launcher")
+        plugin = Plugin(Installation("plugin", "default", "", "plugin", history_exists=True), {})
+        engine = self.engine_with(dict({"plugin": plugin}, **self.adapters))
+        done = engine.sync(source="codex", days=None)
+        self.assertEqual({item["destination"] for item in done}, set(self.adapters) - {"codex"})
+        self.assertEqual(len(engine.errors), 1, engine.errors)
+        self.assertIn("RuntimeError: no launcher", engine.errors[0])
+
     def test_a_plugin_that_fails_while_scanning_does_not_stop_the_scan(self):
         class Plugin(FileAdapter):
             def discover(self):
                 if self.options.get("fail") == "discover":
                     raise RuntimeError("cannot list")
+                if self.options.get("fail") == "shape":
+                    yield {"native_id": "one", "path": "remote://one"}
                 yield SessionRef("one", "remote://one")
 
             def read(self, ref):
                 raise RuntimeError("cannot read")
-        for fail, options in (("cannot list", {"fail": "discover"}), ("cannot read", {}), ("TypeError", {"callback": object()})):
+        for fail, options in (("cannot list", {"fail": "discover"}), ("SessionRef", {"fail": "shape"}), ("cannot read", {}), ("TypeError", {"callback": object()})):
             with self.subTest(fail=fail):
                 plugin = Plugin(Installation("plugin", "default", str(self.base)), options)
                 engine = self.engine_with(dict({"plugin": plugin}, **self.adapters))

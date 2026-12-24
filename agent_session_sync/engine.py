@@ -273,7 +273,10 @@ class Engine:
             if harness and harness not in (endpoint, adapter.installation.harness) or scoped and endpoint != scoped:
                 continue
             try:
-                sources.append((endpoint, adapter, list(adapter.discover())))
+                refs = list(adapter.discover())
+                if not all(isinstance(getattr(ref, "native_id", None), str) and isinstance(getattr(ref, "path", None), str) for ref in refs):
+                    raise SyncError("adapter listed something other than a SessionRef(native_id, path)")
+                sources.append((endpoint, adapter, refs))
             except (OSError, SyncError) as exc:
                 self.errors.append("{}: {}".format(endpoint, exc))
             except Exception as exc:  # a plugin may raise anything; the other harnesses still sync
@@ -758,7 +761,14 @@ class Engine:
             if old:
                 item["legacy_target"] = old["target"]
         else:
-            item["command"] = adapter.launch(folder / "context.md")
+            try:
+                item["command"] = adapter.launch(folder / "context.md")
+            except (SyncError, OSError):
+                raise
+            except Exception as exc:
+                if type(adapter) is BUILTINS.get(adapter.installation.harness):
+                    raise
+                raise SyncError("{}: {}".format(type(exc).__name__, exc))  # a plugin's failure is its own
         files[str(folder / "manifest.json")] = json_bytes(dict(item, state="complete"))
         return item, files
 

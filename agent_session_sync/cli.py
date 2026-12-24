@@ -559,6 +559,23 @@ def trim_logs(directory):
             continue
 
 
+def own_log_handle(directory):
+    """Reopen a log this process inherited as its stderr. On Windows append mode belongs to the
+    process that opened the file: after a trim, the inherited handle would write at its old
+    position and leave a gap of zero bytes before it."""
+    for name in LOGS:
+        path = Path(directory) / name
+        try:
+            if os.path.samestat(os.fstat(2), os.stat(str(path))):
+                handle = os.open(str(path), os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0))
+                try:
+                    os.dup2(handle, 2)
+                finally:
+                    os.close(handle)
+        except (OSError, ValueError):
+            continue
+
+
 REPORTED_KEY = "reported_errors"
 REPORT_AGAIN_SECONDS = 86400
 
@@ -568,6 +585,8 @@ def report_errors(engine, args):
     would repeat a standing error, such as a transcript over the read limit, each time: it prints
     one once a day. The exit status always tells that there were errors."""
     errors = engine.errors
+    if sys.stderr is None:
+        return  # the Windows scheduled task runs without one: a hook's sync, which has the log, reports them
     if errors and args.command == "sync" and args.quiet and not args.dry_run:
         now = time.time()
         try:
@@ -596,10 +615,11 @@ def execute(args):
                              probe=args.refresh or args.command in ("doctor", "discover"))
     args.plugin_errors = []
     adapters = get_adapters(installations, config, args.plugin_errors)
-    if args.plugin_errors and args.command in ("doctor", "discover", "install", "uninstall", "hook"):
-        # The other commands report these with their engine's errors (see run_locked).
+    if args.command != "sync":  # sync reports these with its engine's errors (see run_locked)
         for error in args.plugin_errors:
             print("agent-session-sync: " + error, file=sys.stderr)
+    else:
+        own_log_handle(directory)
     if args.command in ("doctor", "discover"):
         report = [dict(asdict(i), endpoint=i.endpoint, mode="native + context" if adapters[i.endpoint].native_import else "context",
                        format=adapters[i.endpoint].format_name) for i in installations]
@@ -640,8 +660,13 @@ def execute(args):
         if not args.dry_run and args.engine_ready and not drain_only:
             hand_on_pending(args, directory)
         raise
-    for step in args.after_release:
-        step()
+    try:
+        for step in args.after_release:
+            step()
+    except Exception:
+        if not args.dry_run:
+            hand_on_pending(args, directory)  # requests queued meanwhile must not wait for the next hook
+        raise
     if not args.dry_run:
         if args.command == "sync":
             status = max(status, drain_after_release(args, adapters, config, directory))
@@ -763,7 +788,6 @@ def spawn_sync(args, directory, request, depth=0):
         command += ["--project", request["project"]]
     if request.get("hook"):
         command += ["--for-hook"] + list(request["hook"])
-    # The hook runs in the user's project; `python -m` would import a same-named package from it.
     options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "close_fds": True,
                "cwd": str(directory), "env": dict(os.environ, AGENT_SESSION_SYNC_HAND_ON=str(depth))}
     if os.name == "nt":
@@ -870,7 +894,8 @@ def run_locked(args, adapters, config, directory, wait=0):
         if config_removed(args):
             raise SyncError("the configuration was removed while waiting for the sync lock (uninstalled?); nothing done")
         engine = Engine(adapters, directory, args.dry_run, config)
-        engine.errors += args.plugin_errors
+        if args.command == "sync":
+            engine.errors += args.plugin_errors
         args.engine_ready = True
         try:
             if args.command == "list":

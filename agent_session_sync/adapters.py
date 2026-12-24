@@ -2,6 +2,7 @@
 import json
 import re
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -698,9 +699,13 @@ class CommandAdapter(FileAdapter):
                 raise SyncError("adapter {} skipped: no time left before the start hook must answer".format(self.endpoint))
             timeout = left if timeout is None else min(timeout, left)
         try:
-            result = subprocess.run(command, input=json.dumps(dict(protocol_version=1, operation=operation, **kwargs)).encode("utf-8"),
-                                    capture_output=True, timeout=timeout, check=True)
-            value = loads(result.stdout)
+            # Not a pipe: past the timeout Windows waits until every holder of a pipe is gone, and a
+            # .cmd wrapper leaves the program it started behind.
+            with tempfile.TemporaryFile() as output:
+                subprocess.run(command, input=json.dumps(dict(protocol_version=1, operation=operation, **kwargs)).encode("utf-8"),
+                               stdout=output, stderr=subprocess.DEVNULL, timeout=timeout, check=True)
+                output.seek(0)
+                value = loads(output.read())
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             raise SyncError("adapter {} failed: {}".format(self.endpoint, exc))
         if not isinstance(value, dict) or type(value.get("protocol_version")) is not int or value["protocol_version"] != 1:
@@ -757,7 +762,10 @@ def get_adapters(installations, config=None, errors=None):
             if entry.name in result:
                 raise SyncError("duplicate adapter: " + entry.name)
             try:
-                result[entry.name] = entry.load()(config)
+                adapter = entry.load()(config)
+                if not isinstance(getattr(adapter, "installation", None), Installation):
+                    raise SyncError("its factory returned no adapter")
+                result[entry.name] = adapter
             except Exception as exc:
                 if errors is None:
                     raise
