@@ -73,6 +73,31 @@ class SweepAutomationTests(Workspace):
         _, _, removed, _ = edit_hooks(adapter, [], uninstall=True)
         self.assertNotIn("agent-session-sync", json.loads(removed))
 
+    def test_paused_antigravity_hook_is_ours_and_stays_paused(self):
+        adapter = self.adapters["agy"]
+        path = self.base / "agy-config" / "hooks.json"
+        path.parent.mkdir()
+        adapter.options["settings"] = str(path)
+        command = [sys.executable, "-m", "agent_session_sync"]
+        ours = json.loads(edit_hooks(adapter, command)[2])["agent-session-sync"]
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                path.write_bytes(json_bytes({"agent-session-sync": dict(ours, enabled=enabled), "other": {"enabled": False}}))
+                self.assertFalse(edit_hooks(adapter, command)[3])
+                moved = json.loads(edit_hooks(adapter, [sys.executable, "/opt/agent-session-sync.py"])[2])["agent-session-sync"]
+                self.assertIs(moved.pop("enabled"), enabled)
+                self.assertIn("/opt/agent-session-sync.py", json.dumps(moved))
+                self.assertEqual(json.loads(edit_hooks(adapter, [], uninstall=True)[2]), {"other": {"enabled": False}})
+                changes = setup({"agy": adapter}, self.state, {}, no_cron=True)
+                self.assertEqual([c for c in changes if "stay off" in c], [] if enabled else [changes[-1]])
+        for definition in (dict(ours, enabled="false"), dict(ours, enabled=None),
+                           {"enabled": False, "Stop": [{"type": "command", "command": "echo other"}]}):
+            with self.subTest(definition=definition):
+                path.write_bytes(json_bytes({"agent-session-sync": definition}))
+                for uninstall in (False, True):
+                    with self.assertRaises(SyncError):
+                        edit_hooks(adapter, command, uninstall)
+
     def test_env_options_and_unquoted_windows_commands_are_recognized(self):
         # Issue #92
         cases = {

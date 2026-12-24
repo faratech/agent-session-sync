@@ -430,6 +430,8 @@ agent-session-sync --uninstall --purge   # also remove state and archives
 
 Uninstall removes this utility's automation; native session histories remain.
 Settings are backed up before modification and unrelated entries are preserved.
+An Antigravity hook you paused with `"enabled": false` stays paused, and install
+says so.
 `--no-cron` and `--no-hooks` select one part. `update` (or `--update`) runs the
 published installer at a pinned commit; see "Update an existing installation".
 

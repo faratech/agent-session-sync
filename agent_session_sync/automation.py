@@ -121,6 +121,8 @@ def edit_hooks(adapter, command_base, uninstall=False):
         old = hooks.get(OWNER)
         if old is not None and not isinstance(old, dict):
             raise SyncError("invalid named hook definition: " + str(path))
+        # "enabled" is agy's own switch beside the event lists; a hook its user paused stays paused.
+        enabled = old.pop("enabled") if old and isinstance(old.get("enabled"), bool) else None
         # Every handler list under our name must hold only our commands; anything else
         # (another command, or a definition we do not recognize) is not ours to replace.
         if old and not all(isinstance(handlers, list) and all(isinstance(h, dict) and command_is_ours(h) for h in handlers)
@@ -130,6 +132,8 @@ def edit_hooks(adapter, command_base, uninstall=False):
         if not uninstall:
             hooks[OWNER] = {event: [{"type": "command", "command": shell_command(command_base + ["hook", "--harness", adapter.endpoint, "--event", action]), "timeout": 120}]
                             for event, action in (("SessionStart", "start"), ("Stop", "stop"))}
+            if enabled is not None:
+                hooks[OWNER]["enabled"] = enabled
     elif name in ("muse", "claude"):
         for event in ("SessionStart", "Stop"):
             groups = []
@@ -282,7 +286,7 @@ def _setup(adapters, directory, config, config_path=None, uninstall=False, dry_r
         raise SyncError("selected configuration file does not exist: {}".format(Path(config_path).expanduser().resolve()))
     # Scheduler and hook processes read the captured copy, which includes resolved data roots.
     argv = entry_command() + ["--state-dir", str(directory), "--config", str(automation_config)]
-    previews, hook_paths = {}, {}
+    previews, hook_paths, notes = {}, {}, []
     if not no_hooks:
         for adapter in selected:
             if adapter.installation.harness == "codex":
@@ -293,6 +297,10 @@ def _setup(adapters, directory, config, config_path=None, uninstall=False, dry_r
                 raise SyncError("different harnesses cannot share a hook settings file: " + str(path))
             hook_paths[path] = adapter.installation.harness
             previews.setdefault(path, preview)
+            if adapter.installation.harness == "agy" and not uninstall:
+                document = json.loads(preview[2].decode("utf-8"))
+                if (document if path.name == "hooks.json" else document["hooks"])[OWNER].get("enabled") is False:
+                    notes.append("Antigravity hooks stay off; \"enabled\" is false in " + str(path))
         if not uninstall:
             for adapter in recorded:
                 path = settings_path(adapter).expanduser().resolve()
@@ -424,4 +432,4 @@ def _setup(adapters, directory, config, config_path=None, uninstall=False, dry_r
                 directory.rmdir()
             except OSError:
                 pass
-    return changes
+    return changes + notes
