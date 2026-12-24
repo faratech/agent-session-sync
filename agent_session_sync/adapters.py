@@ -577,8 +577,15 @@ class Antigravity(Adapter):
     def keeps_workspace(self, path, size):
         return True  # workspace caches are part of the parse stamp; otherwise the first record wins
 
+    def subagents(self):
+        """Ids of conversations an agent started: each has a marker file in its parent's directory."""
+        return {path.stem for path in (self.home / "brain").glob("*/.system_generated/subagents/*.json")}
+
     def discover(self):
+        subagents = self.subagents()
         for directory in sorted((self.home / "brain").glob("*/.system_generated/logs")):
+            if directory.parent.parent.name in subagents:
+                continue
             path = directory / "transcript_full.jsonl"
             if not path.exists():
                 path = directory / "transcript.jsonl"

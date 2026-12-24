@@ -114,7 +114,9 @@ regression test in `tests/test_issue_regressions.py` or `tests/test_parser_recor
   continuations and nudges are harness turns, and the `goal_control` objective is
   the user's `/goal`; tool-task `output` events are not assistant replies.
 - Antigravity: workspaces come from `history.jsonl`,
-  `cache/conversation_metadata.json`, and `cache/last_conversations.json`.
+  `cache/conversation_metadata.json`, and `cache/last_conversations.json`;
+  conversations named by `brain/*/.system_generated/subagents/<id>.json` are
+  subagents, not sessions.
 - All JSONL: a record torn by an interleaved writer, or cut short by a crash
   before the writer continued (including NUL padding), is dropped with a session
   issue; lone UTF-16 surrogates are replaced with U+FFFD.

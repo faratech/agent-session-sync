@@ -1,11 +1,14 @@
 """Record shapes the Claude, Muse, Antigravity and Copilot parsers must tell apart: what the
 user said, what the harness wrote, and what a tool returned."""
 import isolation  # noqa: F401  (first: keeps tests off the real state and config)
+import io
 import json
 import unittest
+from unittest import mock
 
-from test_sync import IDS, Workspace
+from test_sync import IDS, Workspace, argparse_args
 from agent_session_sync.adapters import HOST_STARTED, SessionRef
+from agent_session_sync.cli import hook
 from agent_session_sync.render import compact
 
 
@@ -175,6 +178,34 @@ class ClaudeRecords(RecordCase):
         session = self.claude(("user", "Fix the slow test."), *self.tool_steps(20), *shell)
         self.assertEqual([e.text for e in session.events if e.kind == "user"], ["Fix the slow test."])
         self.assertIn("user: Fix the slow test.", self.context(session))
+
+
+class AntigravityRecords(RecordCase):
+    def step(self, index, kind, content, source="MODEL", status="DONE"):
+        return {"step_index": index, "type": kind, "source": source, "status": status,
+                "created_at": "2026-10-15T10:00:%02dZ" % index, "content": content}
+
+    def test_subagent_conversations_are_not_sessions(self):
+        # Issue #164
+        child, brain = "aaaaaaaa-0000-4000-8000-000000000164", self.adapters["agy"].home / "brain"
+        marker = brain / IDS["agy"] / ".system_generated/subagents" / (child + ".json")
+        marker.parent.mkdir()
+        marker.write_text(json.dumps({"conversationId": child, "spawnStepIndex": 1}), encoding="utf-8")
+        transcript = self.write_records(brain / child / ".system_generated/logs/transcript_full.jsonl", [
+            self.step(0, "SYSTEM_MESSAGE", "Review the parser.", "SYSTEM"), self.step(1, "PLANNER_RESPONSE", "Reviewed.")])
+        self.assertEqual([ref.native_id for ref in self.adapters["agy"].discover()], [IDS["agy"]])
+        engine = self.engine()
+        engine.sync(days=None)
+        self.assertEqual(engine.errors, [])
+        self.assertIsNone(engine.store.previous("agy:default:" + child, "codex"))
+        # Its hooks record no workspace, inject nothing and request no sync.
+        for sid, event in ((child, "start"), (child, "stop"), (IDS["agy"], "stop")):
+            with self.subTest(sid=sid, event=event):
+                payload = {"conversationId": sid, "workspacePaths": [str(self.project)], "transcriptPath": str(transcript)}
+                with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))), mock.patch.object(engine, "sync") as sync:
+                    self.assertEqual(hook(engine, argparse_args(harness="agy", event=event)), {})
+                self.assertEqual(sync.called, sid != child)
+                self.assertEqual(bool(engine.store.workspace("agy", sid)), sid != child)
 
 
 if __name__ == "__main__":

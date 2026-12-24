@@ -13,7 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from . import __version__
-from .adapters import SessionRef, get_adapters
+from .adapters import Antigravity, SessionRef, get_adapters
 from .blobs import archive_bytes, blob_dir, compact_archives, internalize, read_archive, write_blob
 from .automation import entry_command, setup, shell_command, settings_path
 from .discovery import discover, load_config, state_dir
@@ -220,6 +220,8 @@ def hook_target(adapters, args, payload):
     if not workspace:
         return None
     sid = payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId") or ""
+    if isinstance(adapter, Antigravity) and sid in adapter.subagents():
+        return None  # a subagent's conversation is part of its parent's (see Antigravity.discover)
     # Stored workspaces keep their spelling (launch cwd, Claude project names); only comparisons normcase.
     return adapter, resolved_workspace(workspace), sid, transcript
 

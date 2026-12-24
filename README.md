@@ -197,7 +197,8 @@ Antigravity's full transcript is preferred over its compact transcript. Its
 workspace comes from `history.jsonl`, `cache/conversation_metadata.json`, and
 `cache/last_conversations.json`, and hooks capture associations for new sessions.
 Conversations still without a workspace are skipped during automatic sync; use
-`workspace_map` or an explicit `--project` handoff for them.
+`workspace_map` or an explicit `--project` handoff for them. Conversations of
+Antigravity subagents are not synced as sessions of their own.
 
 ## Configuration and additional harnesses
 
