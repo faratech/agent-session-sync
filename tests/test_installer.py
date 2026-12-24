@@ -214,6 +214,67 @@ class DetectionTests(unittest.TestCase):
             self.assertEqual(found["state_dir"], Path(directory) / "named")
 
 
+class WindowsLauncherTests(unittest.TestCase):
+    PROFILE = "C:\\Users\\Jos\u00e9"
+    PYTHON = "\\Programs\\Python\\Python312\\python.exe"
+    SCRIPT = "\\current\\agent-session-sync.py"
+
+    def launcher(self, script, executable, encoding="cp850"):
+        environ = {"LOCALAPPDATA": self.PROFILE + "\\AppData\\Local", "USERPROFILE": self.PROFILE}
+        return installer.windows_launcher(script, executable, environ, encoding)
+
+    def test_paths_below_the_profile_are_read_the_same_in_every_code_page(self):
+        local = self.PROFILE + "\\AppData\\Local"
+        script = '"%LOCALAPPDATA%\\agent-session-sync\\current\\agent-session-sync.py"'
+        for executable, expected in ((local + self.PYTHON, '"%LOCALAPPDATA%' + self.PYTHON + '"'),
+                                     (local.upper() + self.PYTHON, '"%LOCALAPPDATA%' + self.PYTHON + '"'),
+                                     (self.PROFILE + "\\AppData\\Roaming\\uv\\python.exe", '"%USERPROFILE%\\AppData\\Roaming\\uv\\python.exe"')):
+            with self.subTest(executable=executable):
+                body = self.launcher(local + "\\agent-session-sync" + self.SCRIPT, executable)
+                self.assertEqual(body, "@echo off\r\n{} {} %*\r\n".format(expected, script).encode("ascii"))
+
+    def test_ascii_paths_are_written_out_with_percent_signs_doubled(self):
+        body = self.launcher("D:\\100%\\sync" + self.SCRIPT, "C:\\Python" + self.PYTHON)
+        self.assertEqual(body, ('@echo off\r\n"C:\\Python' + self.PYTHON + '" "D:\\100%%\\sync' + self.SCRIPT + '" %*\r\n').encode("ascii"))
+
+    def test_a_script_elsewhere_is_found_from_the_launcher(self):
+        # Neither the longer name of another profile nor a missing variable may match.
+        for folder in ("D:\\Gr\u00f6\u00dfe", self.PROFILE + "2", "D:\\\u0414\u0430\u043d\u043d\u044b\u0435"):
+            with self.subTest(folder=folder):
+                lines = self.launcher(folder + self.SCRIPT, "C:\\Python\\python.exe").decode("ascii").split("\r\n")
+                self.assertEqual(lines[-2:], ['"C:\\Python\\python.exe" "%here%..\\current\\agent-session-sync.py" %*', ""])
+                self.assertLess(lines.index(":here"), lines.index('set "here=%~dp0"'))
+                self.assertEqual(lines[-3], "call :here")
+
+    def test_an_interpreter_elsewhere_uses_the_code_page_of_the_console_when_it_can(self):
+        script, german, russian = "C:\\sync" + self.SCRIPT, "D:\\Gr\u00f6\u00dfe\\python.exe", "D:\\\u0414\u0430\u043d\u043d\u044b\u0435\\python.exe"
+        self.assertIn(german, self.launcher(script, german).decode("cp850"))
+        self.assertIn(russian, self.launcher(script, russian, "cp866").decode("cp866"))
+        self.assertIn(russian, self.launcher(script, russian).decode("utf-8"))
+        self.assertIn(german, self.launcher(script, german, "no-such-codec").decode("utf-8"))
+
+    def test_launchers_are_written_as_bytes(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(installer, "WINDOWS", True):
+            current = Path(directory) / "current"
+            for path in installer.launchers(current, Path(directory) / "bin"):
+                body = path.read_bytes()
+                self.assertEqual(body, installer.windows_launcher(current / (path.stem + ".py"), sys.executable, os.environ))
+                self.assertNotIn(b"\r\r", body)
+
+    @unittest.skipUnless(os.name == "nt", "runs cmd.exe")
+    def test_a_launcher_below_a_folder_that_is_not_ascii_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            prefix = Path(directory) / "Jos\u00e9"
+            result = subprocess.run([sys.executable, str(ROOT / "install.py"), "--source", str(ROOT), "--prefix", str(prefix),
+                                     "--managed", "--no-automation"], capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            env = dict(os.environ, PATH=str(prefix / "bin"))
+            for name in ('"{}"'.format(prefix / "bin/agent-session-sync.cmd"), "agent-session-sync", '"agent-session-sync"'):
+                with self.subTest(name=name):
+                    result = subprocess.run(name + " --version", shell=True, cwd=directory, env=env, capture_output=True, text=True, timeout=60)
+                    self.assertEqual((result.returncode, result.stdout.strip()), (0, installer.vet(ROOT)), result.stderr)
+
+
 @unittest.skipUnless(os.name == "nt", "requires Windows ACLs")
 class WindowsInheritanceTests(unittest.TestCase):
     def test_install_and_update_inherit_prefix_permissions(self):

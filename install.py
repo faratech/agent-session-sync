@@ -32,7 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 REPO = "faratech/agent-session-sync"
 API = "https://api.github.com/repos/" + REPO
@@ -336,6 +336,34 @@ def rollback(prefix):
     return True
 
 
+def windows_launcher(script, executable, environ, encoding="oem"):
+    """The bytes of a .cmd launcher.
+
+    cmd.exe reads it in the console's code page, where a path that is not ASCII can turn into
+    another one. Such a path is written through a profile variable, or for the script through the
+    launcher's own directory."""
+    def quoted(path):
+        variable = ""
+        if not path.isascii():
+            for name in ("LOCALAPPDATA", "USERPROFILE"):
+                base = (environ.get(name) or "").rstrip("\\")
+                if base and path[:len(base)].lower() == base.lower() and path[len(base):].startswith("\\"):
+                    variable, path = "%" + name + "%", path[len(base):]
+                    break
+        return '"{}{}"'.format(variable, path.replace("%", "%%"))
+    lines = ["@echo off"]
+    executable, target = quoted(str(executable)), quoted(str(script))
+    if not target.isascii():
+        # %~dp0 is the current directory when cmd found the launcher by a quoted name, except in a subroutine.
+        lines += ["goto start", ":here", 'set "here=%~dp0"', "exit /b", ":start", "setlocal", "call :here"]
+        target = '"%here%..\\{}\\{}"'.format(*PureWindowsPath(script).parts[-2:])
+    body = "\r\n".join(lines + ["{} {} %*".format(executable, target), ""])
+    try:
+        return body.encode(encoding)
+    except (LookupError, UnicodeError):  # characters the console's code page does not have
+        return body.encode("utf-8")
+
+
 def launchers(current, directory):
     directory.mkdir(parents=True, exist_ok=True)
     written = []
@@ -343,12 +371,12 @@ def launchers(current, directory):
         target = current / script
         if WINDOWS:
             path = directory / (name + ".cmd")
-            body = '@echo off\r\n"{}" "{}" %*\r\n'.format(sys.executable, target)
+            body = windows_launcher(target, sys.executable, os.environ)
         else:
             path = directory / name
-            body = '#!/bin/sh\nexec "{}" "{}" "$@"\n'.format(sys.executable, target)
+            body = '#!/bin/sh\nexec "{}" "{}" "$@"\n'.format(sys.executable, target).encode("utf-8")
         temporary = path.with_name("." + path.name + ".new")
-        temporary.write_text(body, encoding="utf-8")
+        temporary.write_bytes(body)
         if not WINDOWS:
             temporary.chmod(0o755)
         os.replace(str(temporary), str(path))
