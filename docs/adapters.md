@@ -99,6 +99,9 @@ regression test in `tests/test_issue_regressions.py` or `tests/test_parser_recor
   the session keeps its own turns and an issue starting with `inherited history`. A
   reverted thread keeps its id and its older rollouts
   (`rollout-<time>-<thread>_<rollout>.jsonl` is the next one); only the newest is a session.
+  `<image ...>`/`</image>` and `<audio ...>`/`</audio>` text blocks beside an attached
+  image or audio clip are labels Codex adds, not part of the prompt. An image keeps its data;
+  inline audio is only noted as an attachment.
 - Claude Code: `compact_boundary` records are crossed through `logicalParentUuid`,
   or the last conversation record before the boundary, and bridged
   `isCompactSummary` records are dropped; parallel tool calls and results and

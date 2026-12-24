@@ -165,6 +165,25 @@ INHERITED_TOO_LARGE = "inherited history exceeds the {:g} MiB read limit; earlie
 MAX_ANCESTORS = 256
 
 
+def without_media_labels(content):
+    """A Codex user message's content without the text blocks Codex writes around attached media:
+    '<image name=[Image #1] path="...">' before a local image and '</image>' after it, and the
+    same for audio. Such text with no media beside it is the user's own."""
+    if not isinstance(content, list):
+        return content
+    media = [{"input_image": "image", "input_audio": "audio"}.get(block.get("type")) if isinstance(block, dict) else None
+             for block in content]
+    kept = []
+    for block, before, after in zip(content, [None] + media, media[1:] + [None]):
+        label = block.get("text") if isinstance(block, dict) and block.get("type") == "input_text" else None
+        if isinstance(label, str) and (
+                after and (label == "<" + after + ">" or label.startswith("<" + after + " name=") and label.endswith(">"))
+                or before and label == "</" + before + ">"):
+            continue
+        kept.append(block)
+    return kept
+
+
 class Codex(Adapter):
     native_import = True
     format_name = "rollout JSONL (session_meta / response_item)"
@@ -332,12 +351,17 @@ class Codex(Adapter):
             session.provenance = {"legacy_import": True}
         if self.is_subagent(meta):
             return session
-        prompts = [r["payload"].get("message", "") for r in records
-                   if r.get("type") == "event_msg" and (r.get("payload") or {}).get("type") == "user_message"]
-        # Newer builds record typed prompts as completed UserMessage items instead.
-        prompts += [text(r["payload"]["item"].get("content")) for r in records
-                    if r.get("type") == "event_msg" and (r.get("payload") or {}).get("type") == "item_completed"
-                    and isinstance(r["payload"].get("item"), dict) and r["payload"]["item"].get("type") == "UserMessage"]
+        prompts = []  # (typed text, whether a local image or audio file was attached)
+        for record in records:
+            payload = (record.get("payload") or {}) if record.get("type") == "event_msg" else {}
+            item = payload.get("item")
+            if payload.get("type") == "user_message":
+                prompts.append((payload.get("message", ""), bool(payload.get("local_images") or payload.get("local_audio"))))
+            elif payload.get("type") == "item_completed" and isinstance(item, dict) and item.get("type") == "UserMessage":
+                # Newer builds record typed prompts as completed UserMessage items instead.
+                parts = item.get("content")
+                prompts.append((text(parts), isinstance(parts, list) and any(
+                    isinstance(part, dict) and part.get("type") in ("local_image", "local_audio") for part in parts)))
         for record in records:
             if record.get("type") != "response_item":
                 continue
@@ -345,16 +369,23 @@ class Codex(Adapter):
             kind = payload.get("type")
             if kind == "message":
                 role = payload.get("role")
-                value = text(payload.get("content"))
+                value = text(without_media_labels(payload.get("content")) if role == "user" else payload.get("content"))
                 if role == "user":
-                    if value not in prompts:
+                    # A local file Codex could not attach leaves a note about it beside the typed text.
+                    prompt = next((p for p in prompts if p[0] == value), None) or next(
+                        (p for p in prompts if p[1] and p[0] and (value.endswith("\n" + p[0]) or value.startswith(p[0] + "\n"))), None)
+                    if prompt is None:
                         continue
-                    prompts.remove(value)
+                    prompts.remove(prompt)
+                    value = prompt[0]
                 if role in ("user", "assistant"):
                     self.add(session, record, role, value)
                     for block in payload.get("content", []):
                         if isinstance(block, dict) and block.get("type") in ("input_image", "image"):
                             self.add(session, record, "attachment", "image", data={"reference": block.get("image_url", "")})
+                        elif isinstance(block, dict) and block.get("type") == "input_audio":
+                            # Archives store inline images once (blobs.py) but not audio, so inline audio is left out.
+                            self.add(session, record, "attachment", "audio", data={"reference": block.get("file_id", "")})
             elif kind in ("function_call", "custom_tool_call", "local_shell_call", "web_search_call"):
                 self.add(session, record, "tool_call", name=payload.get("name", kind), call_id=payload.get("call_id"),
                          data={"arguments": payload.get("arguments", payload.get("input", payload.get("action", {})))})

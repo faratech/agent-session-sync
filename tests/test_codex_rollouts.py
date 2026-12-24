@@ -261,5 +261,68 @@ class ForkedImports(CodexThreads):
         self.assertTrue(session.parent.startswith(self.item["source_key"] + "@"))
 
 
+def image(number, path="/tmp/shot.png"):
+    """The three content blocks Codex writes for a local image."""
+    return [{"type": "input_text", "text": '<image name=[Image #{}] path="{}">'.format(number, path)},
+            {"type": "input_image", "image_url": "data:image/png;base64,AAA{}".format(number), "detail": "high"},
+            {"type": "input_text", "text": "</image>"}]
+
+
+AUDIO = [{"type": "input_text", "text": '<audio name=[Audio #1] path="/tmp/note.wav">'},
+         {"type": "input_audio", "audio_url": "data:audio/wav;base64,AAAA"}, {"type": "input_text", "text": "</audio>"}]
+
+
+class AttachedMedia(CodexThreads):
+    """Codex wraps attached media in text blocks that are not part of the prompt."""
+
+    def events(self, content, item, older=None):
+        records = [{"type": "session_meta", "payload": {"id": THREAD, "cwd": str(self.project)}},
+                   {"type": "response_item", "payload": {"type": "message", "role": "user", "content": content}},
+                   {"type": "event_msg", "payload": older or {"type": "item_completed", "item": {"type": "UserMessage", "content": item}}},
+                   {"type": "response_item", "payload": {"type": "message", "role": "assistant",
+                                                         "content": [{"type": "output_text", "text": "A login form."}]}}]
+        session = self.codex.parse(records, SessionRef(THREAD, "rollout.jsonl"))
+        self.assertEqual(session.events.pop().text, "A login form.")
+        return [(e.kind, e.data["reference"] if e.kind == "attachment" else e.text) for e in session.events]
+
+    def test_a_prompt_with_local_media_is_kept_without_the_labels(self):
+        said, local = {"type": "text", "text": "What is this?"}, {"type": "local_image", "path": "/tmp/shot.png"}
+        typed = [{"type": "input_text", "text": "What is this?"}]
+        first, second = ("attachment", "data:image/png;base64,AAA1"), ("attachment", "data:image/png;base64,AAA2")
+        prompt = ("user", "What is this?")
+        for name, content, item, expected in (
+                ("one image", image(1) + typed, [local, said], [prompt, first]),
+                ("two images", image(1) + image(2) + typed, [local, local, said], [prompt, first, second]),
+                ("text first", typed + image(1), [said, local], [prompt, first]),
+                ("image only", image(1), [local], [first]),
+                ("plain label", [{"type": "input_text", "text": "<image>"}, image(1)[1], {"type": "input_text", "text": "</image>"}] + typed,
+                 [{"type": "image", "image_url": "data:image/png;base64,AAA1"}, said], [prompt, first]),
+                ("audio", AUDIO + typed, [{"type": "local_audio", "path": "/tmp/note.wav"}, said], [prompt, ("attachment", "")])):
+            with self.subTest(name):
+                self.assertEqual(self.events(content, item), expected)
+        older = {"type": "user_message", "message": "What is this?", "images": [], "local_images": ["/tmp/shot.png"]}
+        self.assertEqual(self.events(image(1) + typed, None, older), [prompt, first])
+
+    def test_label_text_the_user_typed_is_kept(self):
+        for value in ("</image>", "<image>", "<image name=x>", "Close it with\n</image>"):
+            with self.subTest(value):
+                self.assertEqual(self.events([{"type": "input_text", "text": value}], [{"type": "text", "text": value}]), [("user", value)])
+        # Next to an image of its own, but not a label of that image.
+        content = [{"type": "input_text", "text": "</audio>"}] + image(1)[1:2] + [{"type": "input_text", "text": "<image>"}]
+        item = [{"type": "text", "text": "</audio>"}, {"type": "image", "image_url": "x"}, {"type": "text", "text": "<image>"}]
+        self.assertEqual(self.events(content, item)[0], ("user", "</audio>\n<image>"))
+
+    def test_a_prompt_whose_image_could_not_be_attached_is_kept(self):
+        note = {"type": "input_text", "text": "Image located at `/tmp/shot.png` is invalid: unknown format"}
+        typed, said = {"type": "input_text", "text": "What is this?"}, {"type": "text", "text": "What is this?"}
+        local = {"type": "local_image", "path": "/tmp/shot.png"}
+        older = {"type": "user_message", "message": "What is this?", "local_images": ["/tmp/shot.png"]}
+        self.assertEqual(self.events([note, typed], [local, said]), [("user", "What is this?")])
+        self.assertEqual(self.events([typed, note], [said, local]), [("user", "What is this?")])
+        self.assertEqual(self.events([note, typed], None, older), [("user", "What is this?")])
+        # Without an attachment, text around the prompt means another message (injected instructions).
+        self.assertEqual(self.events([note, typed], [said]), [])
+
+
 if __name__ == "__main__":
     unittest.main()
