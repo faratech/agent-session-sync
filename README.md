@@ -101,7 +101,8 @@ agent-session-sync open agy --project . --dry-run
 `doctor` reports executable paths, versions, data roots, and transfer modes.
 Discovery searches `PATH`, common user installations, npm/pnpm and Cargo
 locations, Homebrew, and Windows npm, Scoop, WinGet, and App Paths. Windows
-`.exe`, `.cmd`, and `.bat` launchers are recognized.
+`.exe`, `.cmd`, and `.bat` launchers are recognized; the current directory is not
+searched there.
 
 Every run looks for the executables, so newly installed and removed ones are
 noticed at once. Only `doctor`, `discover` and `--refresh` ask them for their
