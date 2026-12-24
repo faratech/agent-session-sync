@@ -158,7 +158,8 @@ class DetectionTests(unittest.TestCase):
     def test_state_directory_is_read_from_quoted_windows_commands(self):
         from agent_session_sync import ownership
         from agent_session_sync.automation import shell_command
-        for directory in ("C:\\state dir\\sync", "D:\\sync", "\\\\server\\share\\sync", "C:\\o'brien\\sync"):
+        for directory in ("C:\\state dir\\sync", "D:\\sync", "\\\\server\\share\\sync", "C:\\o'brien\\sync",
+                          "C:\\O\u2019Brien\\sync", "C:\\\u2018a\u2019 \u201ab\u201b'\\sync"):
             argv = ["C:\\Program Files\\Python\\python.exe", "C:\\tools\\agent-session-sync.py", "--state-dir", directory, "hook"]
             for command in (shell_command(argv, windows=True), shell_command(argv, windows=False), shell_command(argv, powershell=True), argv):
                 with self.subTest(command=command), mock.patch.object(installer, "WINDOWS", True):
@@ -167,6 +168,11 @@ class DetectionTests(unittest.TestCase):
                     self.assertEqual(installer._state_option(words), directory)
         self.assertEqual(installer._state_option(["x", "--state-dir=/a", "--state-dir", "/b"]), "/b")
         self.assertIsNone(installer._state_option(["x", "--quiet", "--state-dir"]))
+
+    def test_powershell_words_double_every_character_it_reads_as_a_quote(self):
+        from agent_session_sync.automation import shell_command
+        for quote in "'\u2018\u2019\u201a\u201b":
+            self.assertEqual(shell_command(["O" + quote + "B"], powershell=True), "& 'O" + quote * 2 + "B'")
 
     def test_checkout_is_recognized_in_a_quoted_windows_command(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -235,8 +235,8 @@ def _owned_words(command, ownership):
     """The words of an installed command, split the way this platform wrote it."""
     if isinstance(command, list):
         return command
-    if re.fullmatch(r"&(?: '(?:[^']|'')*')+", command):  # our PowerShell form, which doubles apostrophes
-        return [word.replace("''", "'") for word in re.findall(r"'((?:[^']|'')*)'", command)]
+    if re.fullmatch(r"&(?: '(?:[^']|'')*')+", command):  # our PowerShell form, which doubles every kind of apostrophe
+        return [re.sub("(['\u2018\u2019\u201a\u201b])\\1", r"\1", word) for word in re.findall(r"'((?:[^']|'')*)'", command)]
     candidates = ownership._words(command)
     if WINDOWS:
         candidates.reverse()  # POSIX splitting would turn \\server\share into \server\share

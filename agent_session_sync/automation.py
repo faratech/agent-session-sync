@@ -41,7 +41,8 @@ def entry_command():
 
 def shell_command(argv, windows=None, powershell=False):
     if powershell:
-        return "& " + " ".join("'" + a.replace("'", "''") + "'" for a in argv)
+        # PowerShell takes typographic quotes for the ASCII one, so each kind is doubled.
+        return "& " + " ".join("'" + re.sub("(['\\u2018\\u2019\\u201a\\u201b])", r"\1\1", a) + "'" for a in argv)
     is_windows = os.name == "nt" if windows is None else windows
     if is_windows:
         # Every argument is quoted, including metacharacters in paths without spaces.
