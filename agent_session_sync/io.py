@@ -29,6 +29,9 @@ class TranscriptTooLarge(SyncError):
 MAX_TRANSCRIPT_BYTES = 256 << 20
 MAX_FILE_BYTES = 2 << 30
 BLOCK = 1 << 20
+# The first records of a transcript are kept whether parse() uses them or not: it looks for the mark of a
+# version 1 import only there, and tells a transcript without a record it needs from an empty one.
+LEADING = 5
 # Names of files atomic_write has not finished; prune removes the ones a killed process left.
 TEMPORARY_PREFIX = ".session-sync-"
 SURROGATE_ESCAPE = re.compile(r"\\u[dD][89a-fA-F]")
@@ -345,7 +348,8 @@ def whole(line):
 
     Complete records joined on the line show as }{" or by the NULs between them; valid JSON holds neither.
     A record that was cut off misses closing braces, alone or before another one. The counts agree then
-    only if its text holds as many extra ones by chance, and all that is lost is the note about the cut.
+    only if its text holds as many extra ones by chance. That is missed, as are records joined by a space or
+    a comma, but only the note about it is lost: nothing on the line is used.
     """
     return line.endswith((b"}", b"}\r")) and line.count(b"{") == line.count(b"}") and b'}{"' not in line and b"\0" not in line
 
@@ -393,8 +397,7 @@ def parse_lines(path, lines, unused, room):
     for number, (chunk, last) in enumerate(lines, 1):
         if number == 1 and chunk.startswith(codecs.BOM_UTF8):
             chunk = chunk[len(codecs.BOM_UTF8):]
-        # The first record is kept in any case: parse() tells a transcript without a record it needs from an empty one.
-        skip, found, cut = unused and records and nobody_uses(chunk, unused), [], None
+        skip, found, cut = unused and len(records) >= LEADING and nobody_uses(chunk, unused), [], None
         complete = skip and whole(chunk)
         if not complete:
             if not skip:

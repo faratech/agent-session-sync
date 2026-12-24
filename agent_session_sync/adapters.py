@@ -10,8 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .discovery import Installation
-from .io import (MAX_FILE_BYTES, MAX_TRANSCRIPT_BYTES, Room, SyncError, TranscriptTooLarge, appended_matches, content_blocks,
-                 digest, json_bytes, loads, nobody_uses, read_records, split_lines, whole, workspace_path, zstd_available, zstd_first_line)
+from .io import (LEADING, MAX_FILE_BYTES, MAX_TRANSCRIPT_BYTES, Room, SyncError, TranscriptTooLarge, appended_matches,
+                 content_blocks, digest, json_bytes, loads, nobody_uses, read_records, split_lines, whole, workspace_path,
+                 zstd_available, zstd_first_line)
 from .model import Event, Session, MARKER, identity, timestamp
 
 WORKSPACE_UNKNOWN = "workspace unknown; supply workspace_map or capture a hook notification"
@@ -227,7 +228,7 @@ class Codex(Adapter):
         rb'|function_call_output|custom_tool_call_output)")'
         rb'|event_msg","payload":\{"type":"(?!(?:user_message|item_completed|thread_rolled_back)")'
         rb'|event_msg","payload":\{"type":"item_completed",(?:"\w+":"[^"\\]*",)*"item":\{"type":"(?!UserMessage")'
-        rb')'), re.compile(rb'\{\s*"timestamp"'))
+        rb')'), re.compile(rb'"type"\s*:\s*"(?:session_meta|response_item|event_msg)"'))
 
     def keeps_workspace(self, path, size):
         return not str(path).endswith(".zst")  # the first session_meta names the workspace
@@ -534,9 +535,10 @@ class Claude(Adapter):
     native_import = True
     format_name = "project JSONL (user / assistant)"
     # Request logs and other bookkeeping. Types whose records have a uuid (attachments, progress) are not
-    # among them: the parent chain leads through those.
+    # among them: the parent chain leads through those. A message without a uuid is still used by its type.
     unused = (re.compile(rb'\{"type":"(?:api-request(?:-blob|-shape)?|call-started|data-flow-records|file-history-snapshot|queue-operation)",'),
-              re.compile(rb'"(?:uuid|parentUuid|cwd|gitBranch|customTitle|aiTitle|agent_session_sync)"\s*:'))
+              re.compile(rb'"(?:(?:uuid|parentUuid|cwd|gitBranch|customTitle|aiTitle|agent_session_sync)"\s*:'
+                         rb'|type"\s*:\s*"(?:user|assistant|system|attachment)")'))
 
     def keeps_workspace(self, path, size):
         # The active chain's first record names the workspace; only a new root (an edited
@@ -554,7 +556,7 @@ class Claude(Adapter):
         renamed = [t for t in (r.get("customTitle") for r in records if r.get("type") == "custom-title") if isinstance(t, str) and t.strip()]
         named = renamed or [t for t in (r.get("aiTitle") for r in records if r.get("type") == "ai-title") if isinstance(t, str) and t.strip()]
         summaries = set()
-        if any(r.get("isMeta") and text((r.get("message") or {}).get("content", "")).startswith("[Imported from OpenAI Codex CLI session") for r in records[:5]):
+        if any(r.get("isMeta") and text((r.get("message") or {}).get("content", "")).startswith("[Imported from OpenAI Codex CLI session") for r in records[:LEADING]):
             session.provenance = {"legacy_import": True}
         # Follow the active leaf's parent chain rather than concatenating branches.
         indexed = {r["uuid"]: r for r in records if r.get("uuid")}

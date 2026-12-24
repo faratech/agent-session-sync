@@ -12,7 +12,7 @@ from unittest import mock
 
 from agent_session_sync import adapters as adapters_module, io as io_module
 from agent_session_sync.adapters import INHERITED_FILES_TOO_LARGE, INHERITED_TOO_LARGE, SessionRef
-from agent_session_sync.io import SyncError, find_program, loads, read_records, zstd_available
+from agent_session_sync.io import LEADING, SyncError, find_program, loads, read_records, zstd_available
 from test_codex_rollouts import FORK, SECOND, THREAD, position
 from test_review_round2 import compress, zstd_compress
 from test_sync import IDS, Workspace
@@ -192,7 +192,7 @@ class ClaudeRecordsNobodyUses(Workspace):
         self.assertEqual(expected[-1], ["First.", "Second."])
         with mock.patch.object(io_module, "loads", wraps=loads) as decode:
             self.assertEqual(outcome(self.session(*lines)), expected)
-        self.assertEqual(decode.call_count, 2)
+        self.assertEqual(decode.call_count, LEADING + 1)
         self.assertEqual(expected[1], hashlib.sha256(self.paths["claude"].read_bytes()).hexdigest())
 
     def test_a_link_of_the_parent_chain_is_kept_whatever_its_type(self):
@@ -203,16 +203,44 @@ class ClaudeRecordsNobodyUses(Workspace):
                                self.turn("p5", "p4", "assistant", "Second."))
         self.assertEqual([event.text for event in session.events], ["First.", "Second."])
 
+    def test_leaving_them_out_moves_no_other_record_among_the_first(self):
+        # Only the first records are searched for the mark of a version 1 import, which this conversation just quotes further on.
+        marker = json.loads(self.turn("p1", None, "user", "[Imported from OpenAI Codex CLI session x]"))
+        turns = [compact(dict(marker, isMeta=True)), self.turn("p2", "p1", "user", "First."), self.turn("p3", "p2", "assistant", "Second.")]
+        for before in range(8):
+            with self.subTest(before=before):
+                session = self.session(*(self.LOGS * 2)[:before], *turns)
+                self.assertEqual(outcome(session), outcome(self.session(*(self.LOGS * 2)[:before], *turns, unused=False)))
+                self.assertEqual(session.provenance, {"legacy_import": True} if before < 5 else {})
+        self.assertEqual(sum(found.key.startswith("claude") for found in self.engine().scan()), 1)
+
+    def test_a_record_in_use_beside_one_is_kept_whatever_fields_it_has(self):
+        # A transcript without uuids is read in the order of its records.
+        def bare(kind, value, **fields):
+            return compact(dict({"type": kind, "message": {"role": kind, "content": value}}, **fields))
+
+        first, last = [bare("user", "First.")] * LEADING, bare("user", "Last.")
+        command = "<command-name>/goal</command-name><command-args>Ship it</command-args>"
+        for beside, expected in ((bare("assistant", "Second."), "Second."), (bare("user", "Second."), "Second."),
+                                 (compact({"type": "system", "subtype": "local_command", "content": command}), "/goal Ship it"),
+                                 (compact({"type": "attachment", "attachment": {"type": "queued_command", "prompt": "Queued.", "origin": {"kind": "human"}}}), "Queued.")):
+            for glue in (b"", b"\0", b" ", b",", self.LOGS[0][:60]):
+                with self.subTest(beside=beside, glue=glue):
+                    session = self.session(*first, self.LOGS[-1] + glue + beside, last)
+                    self.assertEqual([event.text for event in session.events], ["First."] * LEADING + [expected, "Last."])
+                    self.assertEqual(outcome(session), outcome(self.session(*first, self.LOGS[-1] + glue + beside, last, unused=False)))
+
     def test_damage_to_them_is_reported_and_recovered_from_as_before(self):
         first, second, log = self.turn("p1", None, "user", "First."), self.turn("p2", "p1", "assistant", "Second."), self.LOGS[1]
         for damaged in ([first + log, second], [first, log + second], [first, log + log, second], [first, log + b"\0\0" + log, second],
                         [first, log[:90], second], [first, log[:90] + second], [first, log[:90] + log, second], [first, log + b"\0", second],
                         [first, log[:90], log, second], [first[:80], log, first, second], [first, log + second + log]):
             with self.subTest(damaged=damaged):
-                session = self.session(*damaged)
-                self.assertEqual(outcome(session), outcome(self.session(*damaged, unused=False)))
-                self.assertEqual([event.text for event in session.events], ["First.", "Second."])
-                self.assertEqual(len(session.issues), 1)
+                for leading in ([], [self.LOGS[0]] * LEADING):  # among the first records, which are kept in any case, and after them
+                    session = self.session(*leading, *damaged)
+                    self.assertEqual(outcome(session), outcome(self.session(*leading, *damaged, unused=False)))
+                    self.assertEqual([event.text for event in session.events], ["First.", "Second."])
+                    self.assertEqual(len(session.issues), 1)
 
     def test_only_text_that_can_hold_a_surrogate_is_searched_for_one(self):
         for data in ('{"a": "\ud800"}', b'{"a": "\xed\xa0\x80"}', '{"a": "\\ud800"}', b'{"a": "\\ud800"}'):
@@ -254,6 +282,10 @@ class LargerThanWhatIsKept(Workspace):
         path.write_bytes(b"\n".join(lines) + b"\n")
         return path
 
+    def kept(self, path, leading=LEADING):
+        """Bytes of the records that are kept: the first ones in any case."""
+        return sum(len(record) + 1 for number, record in enumerate(path.read_bytes().splitlines()) if number < leading or b"{x}" not in record)
+
     def read_codex(self, path, unused=True):
         adapter = self.adapters["codex"]
         with mock.patch.object(adapter, "unused", adapter.unused if unused else None):
@@ -271,11 +303,11 @@ class LargerThanWhatIsKept(Workspace):
         content = path.read_bytes()
         whole = outcome(self.read_codex(path, unused=False))
         self.assertEqual(whole[-1], ["Ask 1", "Answer 1"])
-        self.limits(4096)
-        self.assertGreater(len(content), 10 * 4096)
+        self.limits(self.kept(path))
+        self.assertGreater(len(content), 4 * self.kept(path))
         with mock.patch.object(io_module, "loads", wraps=loads) as decode:
             self.assertEqual(outcome(self.read_codex(path)), whole)
-        self.assertEqual(decode.call_count, 4)
+        self.assertEqual(decode.call_count, LEADING + 3)
         self.assertEqual(whole[1], hashlib.sha256(content).hexdigest())
         if zstd_available():
             session = self.read_codex(compress(path))
@@ -297,6 +329,19 @@ class LargerThanWhatIsKept(Workspace):
         self.assertEqual([event.kind for event in session.events],
                          ["user", "assistant", "tool_call", "tool_result", "tool_call", "tool_result", "tool_call", "tool_call"])
 
+    def test_a_record_in_use_beside_one_nobody_uses_is_kept_whatever_field_it_starts_with(self):
+        answer = compact({"type": "response_item", "timestamp": "2026-10-15T11:00:00Z",
+                          "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Beside"}]}})
+        typed = compact({"type": "event_msg", "timestamp": "2026-10-15T11:00:00Z", "payload": {"type": "user_message", "message": "Beside"}})
+        for noise in self.noise():
+            for glue in (b"", b"\0", b" ", b",", noise[:60]):
+                for beside in ([noise + glue + answer], [self.message("user", "Beside"), noise + glue + typed]):
+                    with self.subTest(noise=noise[:90], glue=glue, beside=len(beside)):
+                        path = self.rollout(noise=self.noise(), extra=beside)
+                        session = self.read_codex(path)
+                        self.assertEqual([event.text for event in session.events], ["Ask 1", "Answer 1", "Beside"])
+                        self.assertEqual(outcome(session), outcome(self.read_codex(path, unused=False)))
+
     def test_a_rollout_without_a_session_meta_is_not_an_empty_one(self):
         path = self.rollout()
         path.write_bytes(b"\n".join(self.noise()) + b"\n")
@@ -306,7 +351,7 @@ class LargerThanWhatIsKept(Workspace):
     def test_records_kept_and_file_size_each_have_a_limit_that_the_error_names(self):
         path = self.rollout(noise=self.noise())
         size = path.stat().st_size
-        kept = sum(len(record) + 1 for record in path.read_bytes().splitlines() if b"{x}" not in record)
+        kept = self.kept(path)
         packed = Path(str(path) + ".zst")
         paths = [path] + ([packed] if zstd_available() else [])
         if len(paths) == 2:
@@ -430,7 +475,7 @@ class LargerThanWhatIsKept(Workspace):
         first = self.rollout(noise=noise)
         second = self.rollout(FORK, position(first), noise)
         third = self.rollout(SECOND, position(second), noise)
-        kept = [sum(len(record) + 1 for record in path.read_bytes().splitlines() if b"{x}" not in record) for path in (first, second, third)]
+        kept = [self.kept(first, 0), self.kept(second, 0), self.kept(third)]
         sizes = [path.stat().st_size for path in (first, second, third)]
         everything = ["Ask 1", "Answer 1", "Ask 3", "Answer 3", "Ask 4", "Answer 4"]
         for limits, texts, issues in (((sum(kept), sum(sizes[:2])), everything, []),
