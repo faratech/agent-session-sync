@@ -2,6 +2,7 @@
 import isolation  # noqa: F401  (first: keeps tests off the real state and config)
 import contextlib
 import http.client
+import importlib.util
 import io
 import json
 import os
@@ -77,6 +78,34 @@ class SweepCliTests(unittest.TestCase):
             status, out, err = self.run_main(self.prefix + ["update", "--quiet", "--ref", SHA])
             self.assertEqual((status, out), (3, ""))
             self.assertIn("install step failed", err)
+
+    def test_update_keeps_the_prefix_of_a_managed_install_and_never_names_another_folder(self):
+        spec = importlib.util.spec_from_file_location("installer_for_prefix", str(REPO / "install.py"))
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        def command(root):
+            with mock.patch.object(cli, "__file__", str(root / "agent_session_sync/cli.py")), \
+                 mock.patch("urllib.request.urlopen", lambda request, timeout=None: FakeResponse(b'"""agent-session-sync installer"""')), \
+                 mock.patch.object(cli.subprocess, "call", return_value=0) as call:
+                self.assertEqual(self.run_main(self.prefix + ["update", "--ref", SHA])[0], 0)
+            return call.call_args[0][0]
+        def staged(name):
+            root = self.base.resolve() / name
+            root.mkdir(parents=True)
+            installer.stage_from(REPO, root)  # exactly what an install holds
+            return root
+        managed = staged("opt/current")
+        (managed / "__pycache__").mkdir()
+        words = command(managed)
+        self.assertEqual(words[words.index("--prefix") + 1], str(managed.parent))
+        # The installer would delete each of these: checkouts and folders that hold anything else.
+        for extra in (".git", "tests", "notes.txt"):
+            with self.subTest(extra=extra):
+                other = staged(extra + "-parent/current")
+                (other / extra).mkdir()
+                self.assertNotIn("--prefix", command(other))
+        self.assertNotIn("--prefix", command(staged("agent-session-sync")))
+        self.assertNotIn("--prefix", command(REPO))
 
     def test_a_cut_off_installer_download_is_reported(self):
         for error in (http.client.IncompleteRead(b"x", 10), http.client.BadStatusLine("x")):

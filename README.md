@@ -45,6 +45,8 @@ when the environment now points elsewhere. If they name more than one, the
 installer lists them, changes nothing, and asks for `--state-dir PATH`. On
 Windows it cannot read the directory from a scheduled task; without hooks, pass
 `--state-dir` if you installed with one.
+`agent-session-sync update` also keeps the location of a managed install made
+with the installer's `--prefix PATH`.
 Machines that only use the CLI get new code and no automation.
 Automation that runs from a git checkout of this repository is left alone (update
 it with `git pull`); `--managed` moves it to the managed install. v1's own

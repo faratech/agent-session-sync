@@ -109,6 +109,13 @@ class ArchiveTests(unittest.TestCase):
 
 
 class DownloadTests(unittest.TestCase):
+    def test_a_prefix_that_cannot_be_written_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()) as output:
+            blocked = Path(directory) / "file"
+            blocked.write_text("in the way")
+            self.assertEqual(installer.main(["--source", str(ROOT), "--prefix", str(blocked / "prefix")]), 1)
+            self.assertIn("cannot install into " + str(blocked / "prefix"), output.getvalue())
+
     def test_a_cut_off_download_fails_cleanly_and_leaves_nothing_behind(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()) as output, \
              mock.patch.object(installer, "fetch", side_effect=http.client.IncompleteRead(b"x", 10)):

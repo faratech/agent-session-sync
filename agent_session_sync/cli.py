@@ -1030,6 +1030,25 @@ def run_locked(args, adapters, config, directory, wait=0):
     return status, pending_launch
 
 
+# Everything install.py's stage_from() writes, and what Python adds when it runs.
+INSTALLED_FILES = {"agent_session_sync", "agent-session-sync.py", "memory-sync.py", "install.py", "pyproject.toml",
+                   "README.md", "LICENSE", "__pycache__"}
+
+
+def managed_prefix():
+    """The --prefix this copy was installed with, or None when the installer did not make it.
+
+    The installer deletes the PREFIX/current it replaces, so any other file there rules it out:
+    a git checkout can also be in a directory named current."""
+    root = Path(__file__).resolve().parents[1]
+    try:
+        if root.name == "current" and INSTALLED_FILES.issuperset(os.listdir(str(root))):
+            return root.parent
+    except OSError:
+        pass
+    return None
+
+
 def update(args):
     """Run the published installer at a pinned commit; it updates code and automation in place."""
     import http.client
@@ -1059,6 +1078,9 @@ def update(args):
         command = [sys.executable, str(installer), "--ref", sha]
         if getattr(args, "state_dir", None):
             command += ["--state-dir", str(Path(args.state_dir).expanduser().absolute())]
+        prefix = managed_prefix()
+        if prefix:
+            command += ["--prefix", str(prefix)]
         if args.dry_run:
             command.append("--dry-run")
         if not (args.json or args.quiet):

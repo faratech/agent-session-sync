@@ -404,8 +404,12 @@ def main(argv=None):
     if args.source is None and args.ref is None and here and (here / "agent_session_sync/cli.py").is_file():
         args.source = str(here)
     prefix = Path(args.prefix).expanduser() if args.prefix else data_home()
-    prefix.mkdir(parents=True, exist_ok=True)
-    staged = create_staging(prefix)
+    try:
+        prefix.mkdir(parents=True, exist_ok=True)
+        staged = create_staging(prefix)
+    except OSError as exc:  # `update` names the prefix of the copy it runs from, which can belong to another user
+        say("cannot install into {}: {}".format(prefix, exc))
+        return 1
     try:
         if args.source:
             say("source: " + str(Path(args.source).resolve()))
