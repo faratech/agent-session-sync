@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_session_sync import cli
+from agent_session_sync import cli, releases
 from agent_session_sync.adapters import BUILTINS
 from agent_session_sync.cli import main
 from agent_session_sync.discovery import discover
@@ -106,6 +106,46 @@ class SweepCliTests(unittest.TestCase):
                 self.assertNotIn("--prefix", command(other))
         self.assertNotIn("--prefix", command(staged("agent-session-sync")))
         self.assertNotIn("--prefix", command(REPO))
+
+    def test_update_installs_the_newest_release(self):
+        installer = b'"""agent-session-sync installer: test"""'
+        for tag, version, status, runs in (("v99.0.0", "99.0.0", 0, 1), ("v" + cli.__version__, cli.__version__, 0, 1), ("v0.0.1", "0.0.1", 0, 0),
+                                           ("nightly", None, 1, 0)):
+            asked = []
+
+            def urlopen(request, timeout=None):
+                asked.append(request.full_url.split("/", 3)[3])
+                return FakeResponse(json.dumps({"tag_name": tag}).encode() if asked[-1].endswith("latest") else
+                                    json.dumps({"sha": SHA}).encode() if "/commits/" in asked[-1] else installer)
+            with self.subTest(tag), mock.patch("urllib.request.urlopen", urlopen), mock.patch.object(cli.subprocess, "call", return_value=0) as call:
+                code, out, _ = self.run_main(self.prefix + ["update"])
+                self.assertEqual((code, call.call_count), (status, runs))
+                if runs:  # the same version is installed again, which repairs an install
+                    self.assertIn(SHA, call.call_args[0][0])
+                    self.assertTrue(asked[1].endswith("/commits/" + tag), asked)
+                elif not status:
+                    self.assertIn("nothing was installed", out)
+                call.reset_mock()
+                code, out, _ = self.run_main(self.prefix + ["update", "--check", "--json"])
+                self.assertEqual((code, call.call_count), (status, 0))
+                if not status:
+                    self.assertEqual(json.loads(out), {"installed": cli.__version__, "release": version, "update_available": tag == "v99.0.0"})
+        self.assertEqual(self.run_main(self.prefix + ["update", "--check", "--ref", "main"])[0], 1)
+
+    def test_a_checkout_never_updates_itself(self):
+        self.state.mkdir()
+        (self.state / "automation-config.json").write_text("{}")
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("network")):
+            self.assertEqual(self.run_main(self.prefix + ["sync", "--quiet"])[0], 0)
+        self.assertFalse((self.state / "self-update.json").exists())
+
+    def test_the_update_uses_a_python_with_output(self):
+        base = self.base / "python"
+        base.mkdir()
+        for name in ("python.exe", "pythonw.exe"):
+            (base / name).write_bytes(b"")
+        with mock.patch.object(releases.sys, "executable", str(base / "pythonw.exe")):
+            self.assertEqual(releases.console_python(), str(base / ("python.exe" if os.name == "nt" else "pythonw.exe")))
 
     def test_a_cut_off_installer_download_is_reported(self):
         for error in (http.client.IncompleteRead(b"x", 10), http.client.BadStatusLine("x")):

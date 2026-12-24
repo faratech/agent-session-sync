@@ -20,7 +20,8 @@ agent-session-sync --install
 The installer needs only Python 3.8+. It installs a managed copy under
 `~/.local/share/agent-session-sync` with launchers in `~/.local/bin` (on Windows,
 `%LOCALAPPDATA%\agent-session-sync` with `.cmd` launchers in its `bin`), pinned to
-one commit (`--ref TAG|BRANCH|SHA`, default `main`).
+one commit (`--ref TAG|BRANCH|SHA`, default the newest release). It [updates
+itself](#automatic-updates) unless you chose a tag or branch.
 When agent-session-sync is already a uv or pipx tool, it upgrades that tool instead.
 Alternatively `uv tool install .` or `pipx install .` from a checkout, or run the
 checkout directly: `python3 agent-session-sync.py doctor`. Keep the package
@@ -35,7 +36,11 @@ tool is installed, including v1 single-script installs:
 curl -fsSL https://raw.githubusercontent.com/faratech/agent-session-sync/main/install.py | python3 - --dry-run
 curl -fsSL https://raw.githubusercontent.com/faratech/agent-session-sync/main/install.py | python3 -
 agent-session-sync update                # v2 installs; --ref and --dry-run work too
+agent-session-sync update --check        # only say whether a newer release exists
 ```
+
+Both install the newest [release](https://github.com/faratech/agent-session-sync/releases);
+`--ref main` installs the development version instead.
 
 The installer detects the automation already in place (v1 or v2 cron lines,
 scheduled tasks, harness hooks, the memory companion) and re-points exactly that
@@ -52,6 +57,29 @@ Machines that only use the CLI get new code and no automation.
 Automation that runs from a git checkout of this repository is left alone (update
 it with `git pull`); `--managed` moves it to the managed install. v1's own
 `--update` cannot install v2; run the installer once on those machines.
+
+### Automatic updates
+
+A managed install, which is what the installer makes, keeps itself up to date. Once a
+day, a scheduled or hook-started sync asks GitHub for the newest release when it is
+done. If that is newer, it runs the release's installer:
+
+- only a published release with a higher version is installed, pinned to its commit;
+- the new version must start here and accept your configuration before it takes the
+  place of the old one;
+- only the program is replaced. Hooks and the schedule stay exactly as they are; if a
+  release changes those, its notes say so, and `agent-session-sync update` renews them;
+- without an answer from GitHub it tries again an hour later, silently.
+
+On Linux and macOS, `sync.log` says when an update was made or failed; on every system
+`agent-session-sync doctor` shows the version and the last error. To turn this off, set
+`"auto_update": false` in the configuration the automation uses, `automation-config.json`
+in the state directory. A version you chose with `--ref` stays until you install another
+one, as `agent-session-sync update` does; release 2.4.0 does not pass that choice on, so
+from there use the installer. Checkouts and uv or pipx tools never update themselves; run
+`agent-session-sync update` for those tools.
+
+### What an installation adds
 
 Installation adds a two-minute scheduler (cron on Linux/macOS, Task Scheduler on
 Windows) and hooks for detected Claude, Muse, Antigravity, and Copilot
@@ -482,7 +510,8 @@ Settings are backed up before modification and unrelated entries are preserved.
 An Antigravity hook you paused with `"enabled": false` stays paused, and install
 says so.
 `--no-cron` and `--no-hooks` select one part. `update` (or `--update`) runs the
-published installer at a pinned commit; see "Update an existing installation".
+installer of the newest release; see "Update an existing installation". Install and
+uninstall wait for a running sync, up to five minutes; `--purge` does not wait.
 
 Recorded hook destinations support cleanup after disabling or removing profiles.
 Purge coordinates with running syncs and retains lock sentinels. When automation

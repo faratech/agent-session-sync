@@ -1,6 +1,7 @@
 import isolation  # noqa: F401  (first: keeps tests off the real state and config)
 import contextlib
 import http.client
+import http.server
 import importlib.util
 import io
 import json
@@ -10,9 +11,13 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
+
+from agent_session_sync import releases
 
 ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("installer", str(ROOT / "install.py"))
@@ -92,13 +97,85 @@ class ArchiveTests(unittest.TestCase):
                     installer.swap(staged, prefix)
             self.assertEqual((prefix / "current/marker").read_text(), "old")
             self.assertFalse((prefix / "previous").exists())
-            # A swapped-in tree that does not start is rolled back to the previous one.
-            installer.swap(staged, prefix)
+            # Hooks run at any time: between two attempts the old tree is in place.
+            refusals, there = [1, 1], []
+
+            def busy(source, target):
+                if source == str(staged) and refusals:
+                    refusals.pop()
+                    raise PermissionError("locked")
+                return real(source, target)
+            with mock.patch.object(installer.os, "replace", busy), \
+                 mock.patch.object(installer.time, "sleep", lambda seconds: there.append((prefix / "current/marker").is_file())):
+                installer.swap(staged, prefix)
+            self.assertEqual(there, [True, True])
+            self.assertFalse((prefix / "current/marker").exists())
             self.assertTrue((prefix / "previous/marker").is_file())
-            self.assertTrue(installer.rollback(prefix))
+            if os.name != "nt":
+                self.assertEqual((prefix / "current").stat().st_mode & 0o777, prefix.stat().st_mode & 0o777)
+            # An installer that was killed between the renames: the only good tree is not deleted.
+            (prefix / "current").rename(prefix / ".staging-y")
+            with mock.patch.object(installer.os, "replace", locked), mock.patch.object(installer.time, "sleep"):
+                with self.assertRaises(OSError):
+                    installer.swap(staged, prefix)
             self.assertEqual((prefix / "current/marker").read_text(), "old")
-            self.assertFalse((prefix / "previous").exists())
-            self.assertFalse(installer.rollback(prefix))
+
+    def test_the_new_tree_is_on_the_disk_before_it_takes_its_place(self):
+        """After a power loss the renames can be there and the contents of the files not."""
+        with tempfile.TemporaryDirectory() as directory:
+            prefix = Path(directory)
+            (prefix / ".staging-x/package").mkdir(parents=True)
+            for name in ("run.py", "package/a.py", "package/b.py"):
+                (prefix / ".staging-x" / name).write_text(name)
+            expected, flushed = {os.stat(str(p)).st_ino for p in (prefix / ".staging-x").rglob("*.py")}, set()
+            replace, fsync = os.replace, os.fsync
+
+            def renamed(old, new):
+                self.assertLessEqual(expected, flushed)
+                replace(old, new)
+
+            def flush(descriptor):
+                flushed.add(os.fstat(descriptor).st_ino)
+                fsync(descriptor)
+            with mock.patch.object(installer.os, "replace", renamed), mock.patch.object(installer.os, "fsync", flush):
+                installer.swap(prefix / ".staging-x", prefix)
+            self.assertEqual((prefix / "current/package/a.py").read_text(), "package/a.py")
+
+    def test_an_old_tree_that_cannot_be_deleted_is_no_obstacle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            prefix = Path(directory)
+            for name in ("current", "previous", ".staging-x"):
+                (prefix / name).mkdir()
+                (prefix / name / "marker").write_text(name)
+            with mock.patch.object(installer.shutil, "rmtree"):
+                installer.swap(prefix / ".staging-x", prefix)
+            self.assertEqual([(prefix / name / "marker").read_text() for name in ("current", "previous")], [".staging-x", "current"])
+
+    def test_a_sync_that_does_not_end_is_waited_for_and_then_left_alone(self):
+        installer.load(ROOT)
+        from agent_session_sync import store
+        waits = []
+
+        @contextlib.contextmanager
+        def busy(directory, dry_run=False, wait=0):
+            waits.append(wait)
+            raise store.Busy("another sync is already running")
+            yield
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()) as output, \
+             mock.patch.object(store, "single_flight", busy), self.assertRaises(installer.Later):
+            with installer.exclusive(directory):
+                self.fail("it was not locked")
+        self.assertEqual((waits, output.getvalue()), ([2, 300], "waiting for the running sync to finish\n"))
+
+    def test_what_killed_installers_left_is_removed_a_day_later(self):
+        with tempfile.TemporaryDirectory() as directory:
+            prefix = Path(directory)
+            for name in (".staging-old", ".download-old", ".staging-new", "current"):
+                (prefix / name / "folder").mkdir(parents=True)
+                if name != ".staging-new":
+                    os.utime(str(prefix / name), (time.time() - 90000,) * 2)
+            installer.sweep(prefix)
+            self.assertEqual(sorted(os.listdir(directory)), [".staging-new", "current"])
 
     def test_vet_refuses_incomplete_trees(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -124,6 +201,62 @@ class DownloadTests(unittest.TestCase):
                     self.assertEqual(installer.main(["--ref", ref, "--prefix", directory]), 1)
                     self.assertIn("cannot download faratech/agent-session-sync@" + ref, output.getvalue())
                     self.assertEqual(os.listdir(directory), [])
+
+    def test_a_damaged_download_is_reported(self):
+        packed = io.BytesIO()
+        with tarfile.open(fileobj=packed, mode="w:gz") as archive:
+            info = tarfile.TarInfo("repo/file")
+            info.size = 100000
+            archive.addfile(info, io.BytesIO(os.urandom(info.size)))
+        whole = packed.getvalue()
+        for data in (whole[:len(whole) // 2], whole[:300] + b"x" * 300 + whole[600:], b"<html>"):
+            for extra, status in (([], 1), (["--unattended", "2.4.0"], installer.TRY_LATER)):
+                with self.subTest(size=len(data), extra=extra), tempfile.TemporaryDirectory() as directory, \
+                     contextlib.redirect_stdout(io.StringIO()) as output, mock.patch.object(installer, "fetch", return_value=data):
+                    self.assertEqual(installer.main(["--ref", "0" * 40, "--prefix", directory] + extra), status)
+                    self.assertIn("cannot download", output.getvalue())
+                    self.assertEqual(os.listdir(directory), [])
+
+    def test_a_download_ends_when_it_is_slow_or_large_or_cut_off(self):
+        class Slow(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "1000")
+                self.end_headers()
+                try:
+                    for _ in range(10 if self.path == "/cut" else 1000):
+                        self.wfile.write(b"x")
+                        self.wfile.flush()
+                        time.sleep(0.05 if self.path == "/slow" else 0)
+                except OSError:
+                    pass
+
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with mock.patch.dict(os.environ, no_proxy="127.0.0.1"):
+            for module in (installer, releases):
+                fetch = lambda path, timeout=5: module.fetch("http://127.0.0.1:{}{}".format(server.server_address[1], path), timeout)
+                with self.subTest(module.__name__):
+                    self.assertEqual(fetch("/"), b"x" * 1000)
+                    started = time.monotonic()
+                    with self.assertRaisesRegex(OSError, "slow"):
+                        fetch("/slow", 0.1)
+                    self.assertLess(time.monotonic() - started, 5)
+                    with self.assertRaises(OSError):
+                        fetch("/cut")
+                    with mock.patch.object(module, "DOWNLOAD_BYTES", 500), self.assertRaisesRegex(OSError, "large"):
+                        fetch("/")
+
+    def test_a_home_with_a_percent_sign(self):
+        with mock.patch.object(installer, "data_home", return_value=Path("/home/100%s")), contextlib.redirect_stdout(io.StringIO()) as output:
+            with self.assertRaises(SystemExit):
+                installer.main(["--help"])
+        self.assertIn("100%s", output.getvalue())
 
     def test_the_ref_is_quoted_when_it_is_resolved(self):
         answer = json.dumps({"sha": "0" * 40}).encode("utf-8")
@@ -322,8 +455,9 @@ throw "Expected inherited Everyone read and execute permissions on $path"
                     self.assertEqual(check.returncode, 0, str(path) + check.stdout + check.stderr)
 
 
-@unittest.skipIf(os.name == "nt", "exercises cron and POSIX launchers")
-class UpdateInPlaceTests(unittest.TestCase):
+class InPlace(unittest.TestCase):
+    """A home with applications and a crontab of its own, for installers and all they start."""
+
     def setUp(self):
         self.base = Path(tempfile.mkdtemp())
         self.home, self.state = self.base / "home", self.base / "state"
@@ -357,6 +491,23 @@ class UpdateInPlaceTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
 
+    def custom_install(self, state):
+        """Automation installed with --state-dir and routes, from a shell that named neither since."""
+        del self.env["AGENT_SESSION_SYNC_STATE_DIR"]
+        self.env["XDG_STATE_HOME"] = str(self.base / "elsewhere")
+        config = self.base / "my.json"
+        config.write_text(json.dumps({"routes": [{"from": "codex", "to": "claude"}], "retention_days": 9}))
+        result = subprocess.run([sys.executable, str(ROOT / "agent-session-sync.py"), "install", "--state-dir", str(state), "--config", str(config)],
+                                env=self.env, cwd=str(self.base), capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def commands(self):
+        hooks = json.loads((self.home / ".claude/settings.json").read_text())["hooks"]
+        return [h["command"] for groups in hooks.values() for g in groups for h in g["hooks"]]
+
+
+@unittest.skipIf(os.name == "nt", "exercises cron and POSIX launchers")
+class UpdateInPlaceTests(InPlace):
     def test_v1_automation_is_moved_to_the_managed_install(self):
         old = self.base / "v1/agent-session-sync.py"
         command = "/usr/bin/python3 {} --quiet".format(old)
@@ -378,20 +529,6 @@ class UpdateInPlaceTests(unittest.TestCase):
         launcher = self.home / ".local/bin/agent-session-sync"
         self.assertEqual(subprocess.run([str(launcher), "--version"], env=self.env, capture_output=True, text=True).stdout.strip(),
                          installer.vet(ROOT))
-
-    def custom_install(self, state):
-        """Automation installed with --state-dir and routes, from a shell that named neither since."""
-        del self.env["AGENT_SESSION_SYNC_STATE_DIR"]
-        self.env["XDG_STATE_HOME"] = str(self.base / "elsewhere")
-        config = self.base / "my.json"
-        config.write_text(json.dumps({"routes": [{"from": "codex", "to": "claude"}], "retention_days": 9}))
-        result = subprocess.run([sys.executable, str(ROOT / "agent-session-sync.py"), "install", "--state-dir", str(state), "--config", str(config)],
-                                env=self.env, cwd=str(self.base), capture_output=True, text=True, timeout=120)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-    def commands(self):
-        hooks = json.loads((self.home / ".claude/settings.json").read_text())["hooks"]
-        return [h["command"] for groups in hooks.values() for g in groups for h in g["hooks"]]
 
     def test_update_keeps_the_state_directory_and_config_of_the_installed_commands(self):
         for name in ("custom", "with space 100%"):  # cron escapes the percent sign

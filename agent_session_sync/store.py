@@ -68,8 +68,9 @@ class Busy(SyncError):
 
 
 @contextmanager
-def single_flight(directory, dry_run=False, wait=0):
-    """The state directory's sync mutex, waiting up to `wait` seconds for it."""
+def single_flight(directory, dry_run=False, wait=0, waiting=None):
+    """The state directory's sync mutex, waiting up to `wait` seconds for it.
+    waiting: called once when that takes longer than a moment."""
     if dry_run:
         yield
         return
@@ -89,14 +90,17 @@ def single_flight(directory, dry_run=False, wait=0):
             import fcntl
             def attempt():
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        deadline = time.monotonic() + wait
+        started = time.monotonic()
         while True:
             try:
                 attempt()
                 break
             except OSError:
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= started + wait:
                     raise Busy("another sync is already running")
+                if waiting and time.monotonic() >= started + 2:
+                    waiting()
+                    waiting = None
                 time.sleep(0.1)
         yield
     finally:

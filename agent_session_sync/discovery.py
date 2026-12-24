@@ -111,8 +111,9 @@ def validate_config(result):
                 or any(not isinstance(k, str) or not isinstance(v, str) for k, v in value["workspace_map"].items())):
             raise SyncError(label + ".workspace_map must map session IDs to workspace strings")
 
-    if "auto_handoff" in result and not isinstance(result["auto_handoff"], bool):
-        raise SyncError("auto_handoff must be a boolean")
+    for name in ("auto_handoff", "auto_update"):
+        if name in result and not isinstance(result[name], bool):
+            raise SyncError(name + " must be a boolean")
     for group in ("harnesses", "adapters"):
         for name, value in result.get(group, {}).items():
             options(value, group + "." + name)

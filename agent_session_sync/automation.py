@@ -264,8 +264,14 @@ def recorded_adapters(directory):
     return adapters
 
 
+# A sync that reads every transcript again after an update can take minutes.
+LOCK_WAIT = 300
+
+
 def setup(adapters, directory, config, config_path=None, uninstall=False, dry_run=False, no_cron=False, no_hooks=False, memories=False, purge=False):
-    with single_flight(Path(directory).expanduser().absolute(), dry_run):
+    def waiting():
+        print("waiting for the running sync to finish", file=sys.stderr, flush=True)
+    with single_flight(Path(directory).expanduser().absolute(), dry_run, 0 if purge else LOCK_WAIT, waiting):
         memory_lock = None
         try:
             if uninstall and purge and memories and not dry_run:
@@ -313,11 +319,13 @@ def _setup(adapters, directory, config, config_path=None, uninstall=False, dry_r
         destinations[tuple(record.values())] = record
     captured["installed_hooks"] = list(destinations.values())
     automation_config = directory / "automation-config.json"
+    if "auto_update" not in captured and automation_config.is_file() and load_config(automation_config).get("auto_update") is False:
+        captured["auto_update"] = False  # turned off there: only its owner turns it on again
     if config_path is not None and not Path(config_path).expanduser().is_file():
         raise SyncError("selected configuration file does not exist: {}".format(Path(config_path).expanduser().resolve()))
     # Scheduler and hook processes read the captured copy, which includes resolved data roots.
     argv = entry_command() + ["--state-dir", str(directory), "--config", str(automation_config)]
-    previews, hook_paths, notes = {}, {}, []
+    previews, hook_paths, dropped, notes = {}, {}, set(), []
     if not no_hooks:
         for adapter in selected:
             if adapter.installation.harness == "codex":
@@ -337,6 +345,7 @@ def _setup(adapters, directory, config, config_path=None, uninstall=False, dry_r
                 path = settings_path(adapter).expanduser().resolve()
                 if path not in previews:
                     previews[path] = edit_hooks(adapter, argv, uninstall=True)
+                    dropped.add(path)
     session = legacy.session_spec()
     session.update(file="agent-session-sync.py", log=str(directory / "sync.log"), blurb="automatic harness handoffs")
     jobs = [(session, argv + ["sync", "--quiet"])]
@@ -406,7 +415,7 @@ def _setup(adapters, directory, config, config_path=None, uninstall=False, dry_r
     for path, raw, data, changed in previews.values():
         if not changed:
             continue
-        changes.append(("remove" if uninstall else "configure") + " hooks: " + str(path))
+        changes.append(("remove" if uninstall or path in dropped else "configure") + " hooks: " + str(path))
         if not dry_run:
             if raw is not None:
                 backup = path.with_name(path.name + ".bak-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f"))
@@ -442,7 +451,7 @@ def _setup(adapters, directory, config, config_path=None, uninstall=False, dry_r
         changes.append("purge state and logs: " + str(directory))
         if not dry_run:
             names = {"discovery.json", "sessions.sqlite3", "sessions.sqlite3-journal", "sessions.sqlite3-wal", "sessions.sqlite3-shm",
-                     "lock", "sync.log", "automation-config.json", "archives", "handoffs", "inbox", "pending", "state.json", "state-v1.json.bak"}
+                     "lock", "sync.log", "self-update.json", "automation-config.json", "archives", "handoffs", "inbox", "pending", "state.json", "state-v1.json.bak"}
             if memories:
                 names.update({"memory-state.json", "memory.lock", "memory-sync.log"})
             # A process can still be waiting on these exact inodes. Unlinking

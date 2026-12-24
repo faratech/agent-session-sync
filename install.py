@@ -6,7 +6,7 @@
 
 Only Python 3.8+ is required. The installer
 
-1. fetches the source pinned to one commit (or uses --source),
+1. fetches the newest release, or the given ref, pinned to one commit (or uses --source),
 2. installs it into a stable managed location -- or, when agent-session-sync
    is already a uv or pipx tool, upgrades that tool instead,
 3. detects the automation already in place (v1 or v2 cron lines, scheduled
@@ -17,6 +17,7 @@ Only Python 3.8+ is required. The installer
 Machines that only use the CLI get new code and no new automation.
 """
 import argparse
+import contextlib
 import http.client
 import io
 import json
@@ -32,6 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zlib
 from pathlib import Path, PureWindowsPath
 
 REPO = "faratech/agent-session-sync"
@@ -41,18 +43,34 @@ SHA = re.compile(r"^[0-9a-f]{40}$")
 WINDOWS = os.name == "nt"
 
 
+class Later(OSError):
+    """Nothing is wrong, but it cannot be done now."""
+
+
+DOWNLOAD_BYTES = 64 << 20
+TRY_LATER = 75  # the exit status of an unattended update that got no download, or no moment without a sync
+
+
 def say(message):
     print(message, flush=True)
 
 
 def fetch(url, timeout=60):
+    """timeout is for each answer of the server; all of them get ten times that."""
     request = urllib.request.Request(url, headers={"User-Agent": "agent-session-sync-installer"})
+    data, end = bytearray(), time.monotonic() + 10 * timeout
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        data = response.read()
         declared = response.headers.get("Content-Length")
+        while True:
+            piece = response.read1(1 << 16)
+            if not piece:
+                break
+            data += piece
+            if len(data) > DOWNLOAD_BYTES or time.monotonic() > end:
+                raise OSError("{} is too large or too slow; stopped after {} bytes".format(url, len(data)))
     if declared is not None and len(data) != int(declared):
         raise OSError("short read from {}: {} of {} bytes".format(url, len(data), declared))
-    return data
+    return bytes(data)
 
 
 def resolve(ref):
@@ -63,6 +81,14 @@ def resolve(ref):
     if not SHA.match(sha):
         raise OSError("cannot resolve {} to a commit".format(ref))
     return sha
+
+
+def newest_release():
+    """The tag of the newest published release."""
+    tag = json.loads(fetch(API + "/releases/latest", timeout=20).decode("utf-8")).get("tag_name")
+    if not isinstance(tag, str) or not tag:
+        raise ValueError("no release found")
+    return tag
 
 
 def extract(data, destination):
@@ -116,10 +142,15 @@ def vet(tree):
             raise OSError("source is missing " + required)
     for path in list(tree.glob("agent_session_sync/*.py")) + [tree / "agent-session-sync.py", tree / "memory-sync.py"]:
         compile(path.read_bytes(), str(path), "exec")
-    match = re.search(r'__version__ = "([^"]+)"', (tree / "agent_session_sync/__init__.py").read_text(encoding="utf-8"))
-    if not match:
+    version = declared_version(tree)
+    if not version:
         raise OSError("source does not declare a version")
-    return match.group(1)
+    return version
+
+
+def declared_version(tree):
+    match = re.search(r'__version__ = "([^"]+)"', (Path(tree) / "agent_session_sync/__init__.py").read_text(encoding="utf-8"))
+    return match.group(1) if match else ""
 
 
 def data_home():
@@ -145,15 +176,22 @@ def tool_manager():
     return None
 
 
-def detect(tree, state_dir=None):
-    """Automation currently installed, judged by the new code's ownership rules."""
+def load(tree):
+    """Import the package of this tree, whatever copy was imported before."""
+    for name in [m for m in sys.modules if m == "agent_session_sync" or m.startswith("agent_session_sync.")]:
+        del sys.modules[name]
     sys.path.insert(0, str(tree))
     try:
-        for name in [m for m in sys.modules if m == "agent_session_sync" or m.startswith("agent_session_sync.")]:
-            del sys.modules[name]
-        from agent_session_sync import automation, discovery, legacy, ownership
+        import agent_session_sync  # noqa: F401
     finally:
         sys.path.pop(0)
+
+
+def detect(tree, state_dir=None):
+    """Automation currently installed, judged by the new code's ownership rules."""
+    load(tree)
+    from agent_session_sync import automation, discovery, legacy, ownership
+    from agent_session_sync.io import SyncError
     found = {"scheduler": False, "hooks": False, "memories": False, "checkouts": set()}
     named = {ownership.SESSION: {}, ownership.MEMORY: {}}  # state directories, with where each was seen
 
@@ -192,7 +230,12 @@ def detect(tree, state_dir=None):
         for spec, key in ((legacy.session_spec(), "scheduler"), (legacy.memory_spec(), "memories")):
             found[key] = found[key] or legacy._task_exists(spec)
     elif shutil.which("crontab"):
-        for line in legacy._crontab_read():
+        try:
+            lines = legacy._crontab_read()
+        except SyncError as exc:  # cron can be closed to this user, whose hooks work all the same
+            lines = []
+            say("note: {}; a schedule there is left as it is".format(exc))
+        for line in lines:
             owner = ownership.cron_owner(line)
             if owner and not line.strip().startswith("#"):
                 command = line.split(None, 1 if line.lstrip().startswith("@") else 5)[-1]
@@ -288,28 +331,49 @@ def _checkout(path):
     return None
 
 
+def flush(tree):
+    """Put a tree on the disk. A rename can get there long before the files' contents: after a power
+    loss they would all be empty, and Python runs an empty program without an error."""
+    for path in list(tree.rglob("*")) + [tree]:
+        directory = path.is_dir()
+        if directory and WINDOWS:
+            continue
+        descriptor = os.open(str(path), os.O_RDWR if WINDOWS else os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        except OSError:
+            if not directory:  # not every file system can do that for a directory
+                raise
+        finally:
+            os.close(descriptor)
+
+
 def swap(staged, prefix):
     """Replace prefix/current with staged; a concurrent run sees one tree or the other.
 
-    The replaced tree stays at prefix/previous until commit() or rollback(). If staged cannot
-    be moved into place, the replaced tree is moved back before the error is raised.
+    The replaced tree stays at prefix/previous until commit(). While staged cannot be moved into
+    place, the replaced tree is moved back: hooks run it at any time.
     """
     current, previous = prefix / "current", prefix / "previous"
-    if previous.exists():
-        shutil.rmtree(str(previous))
-    moved = False
+    restore(prefix)
+    flush(staged)
+    if previous.exists():  # one that commit() could not delete
+        os.replace(str(previous), str(prefix / (".staging-" + uuid.uuid4().hex)))
+    if not WINDOWS:
+        staged.chmod(prefix.stat().st_mode & 0o777)  # it was private while it was made
     for attempt in range(10):
         try:
-            if not moved and current.exists():
+            if current.exists():
                 os.replace(str(current), str(previous))
-                moved = True
-            os.replace(str(staged), str(current))
+            try:
+                os.replace(str(staged), str(current))
+            except OSError:
+                restore(prefix)
+                raise
             break
         except OSError:
             # Windows refuses to rename a directory while a file inside is open.
             if attempt == 9:
-                if moved and not current.exists():
-                    os.replace(str(previous), str(current))
                 raise
             time.sleep(1)
     return current
@@ -321,19 +385,20 @@ def commit(prefix):
         shutil.rmtree(str(previous), ignore_errors=True)
 
 
-def rollback(prefix):
-    """Put the replaced tree back. Returns False when there was none (a first install)."""
-    current, previous = prefix / "current", prefix / "previous"
-    if not previous.exists():
-        return False
-    if current.exists():
-        broken = prefix / ".broken-{}".format(os.getpid())
-        if broken.exists():
-            shutil.rmtree(str(broken), ignore_errors=True)
-        os.replace(str(current), str(broken))
-        shutil.rmtree(str(broken), ignore_errors=True)
-    os.replace(str(previous), str(current))
-    return True
+def restore(prefix):
+    """An installer that was killed between the two renames of swap() left no current."""
+    if (prefix / "previous").exists() and not (prefix / "current").exists():
+        os.replace(str(prefix / "previous"), str(prefix / "current"))
+
+
+def sweep(prefix):
+    """Remove what killed installers left behind."""
+    for path in list(prefix.glob(".staging-*")) + list(prefix.glob(".download-*")):
+        try:
+            if time.time() - path.stat().st_mtime > 86400:
+                shutil.rmtree(str(path), ignore_errors=True)
+        except OSError:
+            pass
 
 
 def windows_launcher(script, executable, environ, encoding="oem"):
@@ -384,6 +449,96 @@ def launchers(current, directory):
     return written
 
 
+def problem_starting(tree, state_dir=None):
+    """Why this tree does not start, or None. With state_dir, it must also accept the configuration
+    that the scheduled syncs and hooks there use."""
+    command = [sys.executable, str(tree / "agent-session-sync.py")]
+    command += ["--version"] if state_dir is None else ["--state-dir", str(state_dir), "--config", str(state_dir / "automation-config.json"),
+                                                        "doctor", "--dry-run", "--json"]
+    try:
+        subprocess.run(command, check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+    except subprocess.CalledProcessError as exc:
+        said = [line for line in exc.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+        return said[-1].strip() if said else str(exc)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return str(exc)
+    return None
+
+
+def newer(version, than):
+    """Whether the release X.Y.Z is above a version, which can be one made before a release (X.Y.Zrc1)."""
+    release, other = re.match(r"(\d+)\.(\d+)\.(\d+)$", version), re.match(r"(\d+)\.(\d+)\.(\d+)(.*)", than, re.S)
+    if not release or not other:
+        return False
+    pair = [tuple(map(int, match.groups()[:3])) for match in (release, other)]
+    return pair[0] > pair[1] or pair[0] == pair[1] and other.group(4) != ""
+
+
+def pin(staged, ref):
+    """Note in a tree that the user chose it: unattended updates leave it alone. The note comes and
+    goes with the tree, so any other installation ends that. `update` hands on commits, and names in
+    the environment what the user typed, if anything. Returns the note."""
+    chosen = os.environ.get("AGENT_SESSION_SYNC_PIN", "" if SHA.match(ref or "") else ref or "")
+    if not chosen or not (staged / "agent_session_sync/releases.py").is_file():  # earlier versions do not update themselves
+        return ""
+    (staged / "pinned").write_text(chosen + "\n", encoding="utf-8")
+    return chosen
+
+
+@contextlib.contextmanager
+def exclusive(directory):
+    """While no sync runs, which would load parts of two versions, and no other installer. After load()."""
+    from agent_session_sync import store
+    if not Path(directory).is_dir():
+        yield  # nothing has ever run there
+        return
+    lock = store.single_flight(directory, wait=2)
+    try:
+        lock.__enter__()
+    except store.Busy:
+        say("waiting for the running sync to finish")
+        lock = store.single_flight(directory, wait=300)
+        try:
+            lock.__enter__()
+        except store.Busy:
+            raise Later("a sync is still running; try again later")
+    try:
+        yield
+    finally:
+        lock.__exit__(None, None, None)
+
+
+def unattended(staged, version, prefix, state_dir, replaces):
+    """What an installed sync asks for when it finds a newer release (see agent_session_sync/releases.py).
+
+    Only the program is replaced, and only by a newer version that starts here and accepts the
+    configuration in use. replaces: the version that asked; another one, or one that the user chose
+    (see pin), was installed meanwhile and stays. Hooks and the schedule run whatever is in
+    prefix/current. They stay as they are, since nobody is there to see what a refresh would add,
+    remove or reset."""
+    current = prefix / "current"
+    if not state_dir or not (current / "agent_session_sync/__init__.py").is_file():
+        say("not an installed copy: " + str(current))
+        return 1
+    problem = problem_starting(staged) or problem_starting(staged, Path(state_dir))
+    if problem:
+        say("{} does not start here: {}".format(version, problem))
+        return 1
+    load(staged)
+    with exclusive(state_dir):
+        before = declared_version(current)
+        if before != replaces or (current / "pinned").exists():
+            say("{} was installed meanwhile".format(before))
+            return 0
+        if not newer(version, before):
+            say("{} is installed; {} is not newer".format(before, version))
+            return 0
+        swap(staged, prefix)
+        commit(prefix)
+    say("installed {} in place of {}".format(version, before))
+    return 0
+
+
 def automation_command(entry, found, dry_run):
     command = entry + ["install", "--state-dir", str(found["state_dir"])]
     if found["captured"].is_file():
@@ -418,13 +573,14 @@ def create_staging(prefix):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Install or update agent-session-sync and its existing automation.")
-    parser.add_argument("--ref", default=None, help="branch, tag, or commit to install (default: main)")
+    parser.add_argument("--ref", default=None, help="branch, tag, or commit to install (default: the newest release)")
     parser.add_argument("--source", help="install from this checkout instead of downloading")
-    parser.add_argument("--prefix", help="managed install location (default: {})".format(data_home()))
+    parser.add_argument("--prefix", help="managed install location (default: {})".format(str(data_home()).replace("%", "%%")))
     parser.add_argument("--state-dir", help="state directory of the existing automation")
     parser.add_argument("--managed", action="store_true", help="use the managed install even when a uv/pipx tool exists")
     parser.add_argument("--no-automation", action="store_true", help="update code only; leave cron and hooks untouched")
     parser.add_argument("--dry-run", action="store_true", help="show what would change without changing it")
+    parser.add_argument("--unattended", metavar="VERSION", help=argparse.SUPPRESS)  # see unattended()
     args = parser.parse_args(argv)
     if sys.version_info < (3, 8):
         say("agent-session-sync needs Python 3.8 or newer")
@@ -435,6 +591,8 @@ def main(argv=None):
     prefix = Path(args.prefix).expanduser() if args.prefix else data_home()
     try:
         prefix.mkdir(parents=True, exist_ok=True)
+        if not args.dry_run:
+            sweep(prefix)
         staged = create_staging(prefix)
     except OSError as exc:  # `update` names the prefix of the copy it runs from, which can belong to another user
         say("cannot install into {}: {}".format(prefix, exc))
@@ -444,8 +602,9 @@ def main(argv=None):
             say("source: " + str(Path(args.source).resolve()))
             stage_from(args.source, staged)
         else:
-            ref = args.ref or "main"
+            ref = args.ref or "the newest release"
             try:
+                ref = args.ref or newest_release()
                 sha = resolve(ref)
                 say("source: {} @ {} ({})".format(REPO, ref, sha[:12]))
                 unpacked = Path(tempfile.mkdtemp(prefix=".download-", dir=str(prefix)))
@@ -454,15 +613,17 @@ def main(argv=None):
                     stage_from(unpacked, staged)
                 finally:
                     shutil.rmtree(str(unpacked), ignore_errors=True)
-            except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError) as exc:
+            except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError, EOFError, tarfile.TarError, zlib.error) as exc:
                 say("cannot download {}@{}: {}".format(REPO, ref, exc))
-                return 1
+                return TRY_LATER if args.unattended else 1
         try:
             version = vet(staged)
         except (OSError, SyntaxError, ValueError) as exc:
             say("refusing source: {}".format(exc))
             return 1
         say("version: " + version)
+        if args.unattended:
+            return unattended(staged, version, prefix, args.state_dir, args.unattended)
         found = detect(staged, args.state_dir)
         if found["ambiguous"] and not args.no_automation and (args.managed or not found["checkouts"]):
             say("cannot tell which state directory the existing automation uses. Its commands name:")
@@ -497,15 +658,16 @@ def main(argv=None):
             subprocess.run(["pipx", "install", "--force", str(staged)], check=True)
             entry = [shutil.which("agent-session-sync") or "agent-session-sync"]
         else:
-            current = swap(staged, prefix)
-            try:
-                subprocess.run([sys.executable, str(current / "agent-session-sync.py"), "--version"], check=True, capture_output=True)
-            except (OSError, subprocess.CalledProcessError) as exc:
-                restored = rollback(prefix)
-                say("the new install does not start ({}); {}".format(
-                    exc, "the previous install was restored" if restored else "no previous install to restore"))
+            problem = problem_starting(staged)
+            if problem:
+                say("the new version does not start here ({}); nothing was changed".format(problem))
                 return 1
-            commit(prefix)
+            chosen = "" if args.source else pin(staged, args.ref)
+            with exclusive(found["state_dir"]):
+                current = swap(staged, prefix)
+                commit(prefix)
+            if chosen:
+                say("It stays at {} until you run `agent-session-sync update`.".format(chosen))
             for path in launchers(current, bin_dir(prefix)):
                 say("launcher: " + str(path))
             if str(bin_dir(prefix)) not in os.environ.get("PATH", "").split(os.pathsep):
@@ -521,6 +683,9 @@ def main(argv=None):
             say("no automation found; enable it with `agent-session-sync install`")
         say("agent-session-sync {} is installed.".format(version))
         return 0
+    except Later as exc:
+        say(str(exc))
+        return TRY_LATER if args.unattended else 1
     except (subprocess.CalledProcessError, OSError) as exc:
         say("install step failed: {}".format(exc))
         return 1

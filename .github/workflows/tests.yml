@@ -23,3 +23,6 @@ jobs:
       - run: python -m pip install .
       - run: python -m unittest discover -s tests -v
       - run: agent-session-sync --version
+      # Installed copies compare the two, to see whether a release is newer.
+      - if: startsWith(github.ref, 'refs/tags/v')
+        run: python -c "import os, agent_session_sync as a; assert os.environ['GITHUB_REF_NAME'] == 'v' + a.__version__"

@@ -12,7 +12,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
-from . import __version__, cleanup, codex_app
+from . import __version__, cleanup, codex_app, releases
 from .adapters import Antigravity, HOST_STARTED, SessionRef, get_adapters
 from .blobs import archive_bytes, blob_dir, compact_archives, internalize, read_archive, write_blob
 from .automation import entry_command, setup, shell_command, settings_path
@@ -101,8 +101,9 @@ def parser():
                          help="also move inline images out of older archives and compress the index (one-time conversion)")
     subs.add_parser("clean-imports", parents=[common],
                     help="remove unused imports of conversations that sync leaves out now (see --dry-run)")
-    command = subs.add_parser("update", parents=[common], help="update this install and refresh its automation")
-    command.add_argument("--ref", default="main")
+    command = subs.add_parser("update", parents=[common], help="update this install to the newest release and refresh its automation")
+    command.add_argument("--ref", default=None, help="tag, branch or commit to install instead; main is the development version")
+    command.add_argument("--check", action="store_true", help="only say whether a newer release exists")
     command.add_argument("--memories", action="store_true", help=argparse.SUPPRESS)
     command = subs.add_parser("hook", parents=[common], help="internal lifecycle handler")
     command.add_argument("--harness", required=True)
@@ -654,6 +655,19 @@ def execute(args):
     directory = (Path(args.state_dir).expanduser() if args.state_dir else state_dir()).absolute()
     if args.command == "update":
         return update(args)
+    scheduled = args.command == "sync" and args.quiet and not args.dry_run and config.get("auto_update") is not False
+    try:
+        status = run_command(args, config, directory)
+    except Exception:
+        if scheduled:  # a newer release may fix what stopped this one
+            releases.self_update(directory, managed_prefix)
+        raise
+    if scheduled and not config_removed(args):
+        releases.self_update(directory, managed_prefix)
+    return status
+
+
+def run_command(args, config, directory):
     installations = discover(config, args.refresh, args.dry_run, directory,
                              probe=args.refresh or args.command in ("doctor", "discover"))
     args.plugin_errors = []
@@ -666,10 +680,13 @@ def execute(args):
     if args.command in ("doctor", "discover"):
         report = [dict(asdict(i), endpoint=i.endpoint, mode="native + context" if adapters[i.endpoint].native_import else "context",
                        format=adapters[i.endpoint].format_name) for i in installations]
+        updates = releases.status(directory, managed_prefix) if args.command == "doctor" else None
         if args.json:
-            emit({"installations": report, "cache": str(directory / "discovery.json"), "cache_ttl_seconds": 86400}, args)
+            emit(dict({"installations": report, "cache": str(directory / "discovery.json"), "cache_ttl_seconds": 86400},
+                      **{"updates": updates} if updates else {}), args)
         else:
-            emit(["{}: {} | {} | {}".format(i["endpoint"], i["executable"] or "not installed", i["version"], i["mode"]) for i in report], args)
+            emit(["{}: {} | {} | {}".format(i["endpoint"], i["executable"] or "not installed", i["version"], i["mode"]) for i in report]
+                 + ([releases.describe(updates)] if updates else []), args)
         return 0
     if args.command in ("install", "uninstall"):
         changes = setup(adapters, directory, config, args.config, args.command == "uninstall", args.dry_run,
@@ -1102,9 +1119,9 @@ def run_locked(args, adapters, config, directory, wait=0):
     return status, pending_launch
 
 
-# Everything install.py's stage_from() writes, and what Python adds when it runs.
+# Everything install.py writes, and what Python adds.
 INSTALLED_FILES = {"agent_session_sync", "agent-session-sync.py", "memory-sync.py", "install.py", "pyproject.toml",
-                   "README.md", "LICENSE", "__pycache__"}
+                   "README.md", "LICENSE", "__pycache__", releases.PINNED}
 
 
 def managed_prefix():
@@ -1122,46 +1139,44 @@ def managed_prefix():
 
 
 def update(args):
-    """Run the published installer at a pinned commit; it updates code and automation in place."""
-    import http.client
-    import tempfile
-    import urllib.parse
-    import urllib.request
+    """Run a release's published installer; it updates code and automation in place."""
     if args.memories:
         # The installer refreshes the automation already in place; it never adds any.
         raise SyncError("update keeps the automation already in place; enable the memory companion "
                         "with `agent-session-sync install --memories`")
-    repo = "faratech/agent-session-sync"
-    def fetch(url):
-        request = urllib.request.Request(url, headers={"User-Agent": "agent-session-sync-updater"})
-        with urllib.request.urlopen(request, timeout=60) as response:
-            return response.read()
-    try:
-        sha = args.ref if re.fullmatch(r"[0-9a-f]{40}", args.ref) else json.loads(fetch("https://api.github.com/repos/{}/commits/{}".format(repo, urllib.parse.quote(args.ref, safe="/"))))["sha"]
-        source = fetch("https://raw.githubusercontent.com/{}/{}/install.py".format(repo, sha))
-        compile(source, "install.py", "exec")
-    except (OSError, ValueError, KeyError, SyntaxError, http.client.HTTPException) as exc:
-        raise SyncError("cannot fetch the installer for {}: {}".format(args.ref, exc))
-    if b'"""agent-session-sync installer' not in source:
-        raise SyncError("the fetched installer is not this project's installer")
-    with tempfile.TemporaryDirectory() as directory:
-        installer = Path(directory) / "install.py"
-        installer.write_bytes(source)
-        command = [sys.executable, str(installer), "--ref", sha]
+    if args.check and args.ref:
+        raise SyncError("--check looks up the newest release; it takes no --ref")
+    ref, prefix = args.ref, managed_prefix()
+    if ref is None:
+        version, ref = releases.latest()
+        newer = releases.newer(version)
+        if args.check:
+            emit({"installed": __version__, "release": version, "update_available": newer} if args.json else
+                 "agent-session-sync {} is installed; {}".format(__version__, "{} is available: run `agent-session-sync update`".format(version)
+                                                                 if newer else "the newest release is " + version), args)
+            return 0
+        if not newer and releases.number(version) != releases.number(__version__):
+            if prefix and not args.dry_run and releases.pinned(prefix):
+                (prefix / "current" / releases.PINNED).unlink()
+            message = "agent-session-sync {} is newer than the newest release, {}; nothing was installed. `--ref main` installs the " \
+                      "development version, `--ref {}` this release.".format(__version__, version, ref)
+            emit({"ref": ref, "commit": None, "dry_run": args.dry_run, "status": 0, "output": [message]} if args.json else message, args)
+            return 0
+    # The installer gets a commit. This names what the user chose, for the note in the installed copy.
+    environment = dict(os.environ, AGENT_SESSION_SYNC_PIN=args.ref or "")
+    with releases.installer(ref) as (command, sha):
         if getattr(args, "state_dir", None):
             command += ["--state-dir", str(Path(args.state_dir).expanduser().absolute())]
-        prefix = managed_prefix()
         if prefix:
             command += ["--prefix", str(prefix)]
         if args.dry_run:
             command.append("--dry-run")
         if not (args.json or args.quiet):
-            return subprocess.call(command)
+            return subprocess.call(command, env=environment)
         # The installer always narrates; keep that out of machine-readable or quiet output.
-        process = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 text=True, encoding="utf-8", errors="replace")
+        process = releases.captured(command, env=environment)
         if args.json:
-            emit({"ref": args.ref, "commit": sha, "dry_run": args.dry_run, "status": process.returncode,
+            emit({"ref": ref, "commit": sha, "dry_run": args.dry_run, "status": process.returncode,
                   "output": process.stdout.splitlines()}, args)
         elif process.returncode:
             sys.stderr.write(process.stdout)
