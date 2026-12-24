@@ -539,6 +539,39 @@ class LargerThanWhatIsKept(Workspace):
         engine.sync(days=None)
         self.assertEqual(engine.store.refusals(), {})
 
+    def test_a_transcript_that_was_read_since_it_was_too_large_is_read_again(self):
+        path = self.rollout(noise=self.noise(), extra=[self.message("user", "x" * 9000)])
+        size = path.stat().st_size
+        self.limits(self.kept(path) - 1)
+        engine = self.engine()
+
+        def errors():
+            engine.errors = []
+            engine.sync(days=None)
+            return len(engine.errors)
+        self.assertEqual((errors(), len(engine.store.refusals())), (1, 1))
+        with mock.patch.object(engine_module, "HOT_BYTES", 1):  # trimmed, and written to again: its parse is not kept
+            with path.open("rb+") as stream:
+                stream.truncate(position(path, "x" * 9000)["end_byte_offset"])
+            self.assertEqual((errors(), engine.store.refusals()), (0, {}))
+        with path.open("ab") as stream:
+            while stream.tell() < size:
+                stream.write(self.noise()[0] + b"\n")
+        self.assertEqual(errors(), 0)
+
+    def test_a_larger_file_in_the_place_of_one_that_was_too_large_is_read(self):
+        path = self.rollout(noise=self.noise(), extra=[self.message("user", "x" * 9000)])
+        self.limits(self.kept(path) - 1)
+        engine = self.engine()
+        engine.sync(days=None)
+        self.assertEqual(len(engine.errors), 1)
+        other = path.with_name("other")
+        path.rename(other)  # its inode stays taken
+        self.assertGreater(self.rollout(noise=self.noise(4000)).stat().st_size, other.stat().st_size)
+        engine.errors = []
+        engine.sync(days=None)
+        self.assertEqual((engine.errors, engine.store.refusals()), ([], {}))
+
     def test_history_that_is_too_large_is_read_once_and_not_on_every_pass(self):
         noise = self.noise()
         first = self.rollout(noise=noise)

@@ -413,10 +413,10 @@ class Engine:
                         # Codex compressed the rollout this tool had parsed (it keeps the mtime): same content.
                         cached = self.store.compressed_twin(key, absolute, stamp)
                     known = refused.get(key) if cached is None and st and not force else None
-                    if known and known[:2] == [absolute, extra] and (known[2:4] == [st.st_size, st.st_mtime_ns]
-                                                                     or absolute.endswith(".jsonl") and st.st_size >= known[2]):
+                    if known and known[:3] == [absolute, extra, st.st_ino] and (
+                            known[3:5] == [st.st_size, st.st_mtime_ns] or absolute.endswith(".jsonl") and st.st_size >= known[3]):
                         # JSONL only grows. Reading it up to the limit again takes seconds, on every pass.
-                        raise SyncError(known[4])
+                        raise SyncError(known[5])
                     try:
                         session = Session.from_dict(cached) if cached else self.read_ref(adapter, ref)
                     except SyncError:
@@ -424,6 +424,8 @@ class Engine:
                             raise
                         cached = None
                         session = self.read_ref(adapter, ref)
+                    if not cached and key in refused:
+                        self.store.note_refusal(key)
                     has_workspace = bool(session.workspace)
                     explicit_unknown = ref.native_id in adapter.options.get("workspace_map", {}) and not adapter.options["workspace_map"][ref.native_id]
                     if not explicit_unknown:
@@ -445,8 +447,6 @@ class Engine:
                         self.store.remember_workspace(session, stamp)
                         self.store.db.commit()
                     elif not cached:
-                        if key in refused:
-                            self.store.note_refusal(key)
                         self.store.remember(session, stamp)
                         # The transcript can name another session than its file does.
                         summaries.pop(session.key, None)
@@ -487,7 +487,7 @@ class Engine:
                     if builtin and isinstance(exc, FileNotFoundError) and not os.path.lexists(ref.path):
                         continue  # deleted since it was listed, by its app or by a prune, or renamed
                     if builtin and st and isinstance(exc, TranscriptTooLarge):
-                        self.store.note_refusal(key, [absolute, extra, st.st_size, st.st_mtime_ns, str(exc)])
+                        self.store.note_refusal(key, [absolute, extra, st.st_ino, st.st_size, st.st_mtime_ns, str(exc)])
                     self.errors.append("{}: {}".format(ref.path, exc))
             if isinstance(adapter, Codex) and adapter.refused_bases != bases:
                 self.store.save_refused_bases(endpoint, extra, adapter.refused_bases)

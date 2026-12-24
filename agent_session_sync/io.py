@@ -25,7 +25,8 @@ class TranscriptTooLarge(SyncError):
 
 
 # The records kept of one conversation, as they stand in its files, and the size of one file (decoded).
-# Only an adapter that leaves records out reads a file larger than what it may keep.
+# Only an adapter that leaves records out reads a file larger than what it may keep. Raise PARSER_VERSION
+# along with these: transcripts that were refused for them are remembered by it (see Engine.scan).
 MAX_TRANSCRIPT_BYTES = 256 << 20
 MAX_FILE_BYTES = 2 << 30
 BLOCK = 1 << 20

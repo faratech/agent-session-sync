@@ -596,7 +596,7 @@ class Store:
                 self.db.execute("INSERT INTO metadata VALUES (?, ?)", ("missing:" + key, rollout))
 
     def refusals(self):
-        """{source key: [path, parser inputs, size, mtime, error]} of the transcripts that were too large to read."""
+        """{source key: [path, parser inputs, inode, size, mtime, error]} of the transcripts that were too large to read."""
         rows = self.db.execute("SELECT key, value FROM metadata WHERE key >= 'oversized:' AND key < 'oversized;'")
         return {key[len("oversized:"):]: json.loads(value) for key, value in rows}
 
