@@ -1,6 +1,7 @@
 import isolation  # noqa: F401  (first: keeps tests off the real state and config)
 import contextlib
 import io
+import itertools
 import os
 import time
 import types
@@ -27,8 +28,13 @@ def age(paths, days):
             os.utime(path, (stamp, stamp))
 
 
+# Transfers aged one after another get strictly increasing times. A coarse clock (Windows before
+# Python 3.13) can return the same time twice, and prune breaks a tie between two snapshots by name.
+_order = itertools.count()
+
+
 def age_transfer(state, item, days):
-    stamp_transfer(item, time.time() - days * DAY)
+    stamp_transfer(item, time.time() - days * DAY + next(_order) * 0.01)
 
 
 def stamp_transfer(item, stamp):
@@ -127,6 +133,18 @@ class PruneTests(Workspace):
         prune(engine.store, self.state, 7)
         self.assertFalse(older.exists())
         self.assertTrue(newer.is_file() and newer.with_suffix(".md").is_file())
+
+    def test_snapshots_aged_at_one_clock_reading_keep_the_newest_transfer(self):
+        engine = self.engine()
+        items = self.revisions(engine, 4)
+        frozen = time.time()
+        with mock.patch.object(time, "time", return_value=frozen):
+            for item in items:
+                age_transfer(self.state, item, 30)
+        stamps = [Path(item["archive"]).stat().st_mtime for item in items]
+        self.assertEqual(sorted(set(stamps)), stamps, "each later transfer is strictly newer")
+        prune(engine.store, self.state, 7)
+        self.assertEqual([Path(item["archive"]).is_file() for item in items], [False, False, False, True])
 
     def revisions(self, engine, count):
         items = [engine.handoff(self.read("codex"), "claude")]
