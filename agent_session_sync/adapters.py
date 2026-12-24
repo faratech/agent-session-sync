@@ -294,12 +294,14 @@ class Codex(Adapter):
 
     def subagent(self, ref):
         """A subagent rollout parses to its session_meta alone, so only that first record is
-        read: a large one still being written is otherwise read in full on every sync."""
-        if ref.path.endswith(".zst"):
-            return None
+        read: a large one still being written is otherwise read in full on every sync, and
+        a compressed one is decoded in full. None: not a subagent, or the full read decides."""
         try:
             with open(ref.path, "rb") as handle:
-                line = handle.readline(4 << 20)
+                if ref.path.endswith(".zst"):
+                    line = read_zstd_head(ref.path, handle, 4 << 20, line=True) or b""
+                else:
+                    line = handle.readline(4 << 20)
             record = loads(line) if line.endswith(b"\n") else None
         except (OSError, ValueError, SyncError):
             return None

@@ -162,19 +162,53 @@ class TranscriptReadLimit(Workspace):
                 read_records(path)
 
 
+def in_process_zstd():
+    """Whether this Python can decode zstd without the command."""
+    for name in ("compression.zstd", "zstandard"):
+        try:
+            __import__(name)
+            return True
+        except ImportError:
+            pass
+    return False
+
+
 class SubagentRolloutsReadOneRecord(Workspace):
-    def test_only_the_session_meta_of_a_subagent_rollout_is_read(self):
+    def subagent(self):
         path = self.paths["codex"]
         records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
         for record in records:
             if record.get("type") == "session_meta":
                 record["payload"]["thread_source"] = "subagent"
         path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+        return path, records
+
+    def test_only_the_session_meta_of_a_subagent_rollout_is_read(self):
+        path, records = self.subagent()
         adapter = self.adapters["codex"]
         expected = adapter.parse(records, SessionRef(IDS["codex"], str(path)))
-        with mock.patch("agent_session_sync.adapters.read_records", side_effect=AssertionError("read in full")):
-            session = adapter.read(SessionRef(IDS["codex"], str(path)))
-        self.assertEqual((session.native_id, session.workspace, session.events), (expected.native_id, expected.workspace, []))
+        paths = [path]
+        if in_process_zstd():
+            paths.append(Path(str(path) + ".zst"))
+            paths[-1].write_bytes(zstd_compress(path.read_bytes()))
+        for path in paths:
+            with self.subTest(path.suffix), \
+                    mock.patch("agent_session_sync.adapters.read_records", side_effect=AssertionError("read in full")):
+                session = adapter.read(SessionRef(IDS["codex"], str(path)))
+                self.assertEqual((session.native_id, session.workspace, session.events),
+                                 (expected.native_id, expected.workspace, []))
+
+    def test_a_compressed_subagent_rollout_that_cannot_be_streamed_is_read_in_full(self):
+        path = compress(self.subagent()[0])
+        ref, adapter = SessionRef(IDS["codex"], str(path)), self.adapters["codex"]
+        with mock.patch.dict(sys.modules, {"compression": None, "compression.zstd": None, "zstandard": None}):
+            if io_module.find_program("zstd"):  # the command decodes whole files only
+                self.assertIsNone(adapter.subagent(ref))
+                self.assertEqual(adapter.read(ref).events, [])
+        path.write_bytes(path.read_bytes()[:40])
+        self.assertIsNone(adapter.subagent(ref))
+        with self.assertRaisesRegex(SyncError, "cannot decompress"):
+            adapter.read(ref)
 
 
 def strip_provenance(path):
