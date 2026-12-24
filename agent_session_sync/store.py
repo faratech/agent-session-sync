@@ -10,7 +10,7 @@ import zlib
 from contextlib import contextmanager
 from pathlib import Path
 
-from .io import SyncError, atomic_write, loads, normalized_workspace, utf8_pieces, zstd_content_size
+from .io import SyncError, atomic_write, loads, normalized_workspace, scrub, utf8_pieces, zstd_content_size
 from .model import Session, imported_snapshot, json_parts
 
 APPLICATION_ID = 0x41535359
@@ -20,6 +20,8 @@ BACKUP_BUSY_TIMEOUT = 5.0
 INDEX_VERSION = 3
 COMPRESS_OVER = 4096
 COMPRESSED = b"z1:"
+# SQLite before 3.32 accepts at most 999 values in one statement.
+KEYS_PER_QUERY = 500
 
 
 def encode_document(strings):
@@ -403,14 +405,23 @@ class Store:
                 pass
         return None
 
-    def sync_records(self):
-        """What automatic sync remembers of unchanged sources, read at once rather than by a query for
-        each: the summaries {key: (path, stamp, workspace, updated, revision)}, the skips (see Engine.scan)
-        {key: (path, stamp)}, and the metadata keys of bindings, which overrule both. Storing a parse
-        deletes the summary and the skip of its key: a caller that does so drops them here too."""
-        return ({row[0]: tuple(row)[1:] for row in self.db.execute("SELECT key, source_path, stat, workspace, updated, revision FROM sync_summaries")},
-                {row[0]: tuple(row)[1:] for row in self.db.execute("SELECT key, source_path, stat FROM sync_skips")},
-                {row[0] for row in self.db.execute("SELECT key FROM metadata WHERE key >= 'binding:' AND key < 'binding;'")})
+    def sync_records(self, sources):
+        """What automatic sync remembers of these sources, {key: metadata key of its binding}, read many at
+        a time rather than by a query for each: the summaries {key: (path, stamp, workspace, updated, revision)},
+        the skips (see Engine.scan) {key: (path, stamp)}, and those bindings that exist, which overrule both.
+        Storing a parse deletes the summary and the skip of its key: a caller that does so drops them here too."""
+        summaries, skips, bindings = {}, {}, set()
+        # Never the whole tables: rows of conversations that are gone can stay for good (see prune.forget_missing).
+        # SQLite refuses a name that is not valid Unicode; scrubbed, it finds nothing instead of failing the others.
+        keys, names = scrub(list(sources)), scrub(list(sources.values()))
+        for start in range(0, len(keys), KEYS_PER_QUERY):
+            part, bound = keys[start:start + KEYS_PER_QUERY], names[start:start + KEYS_PER_QUERY]
+            listed = " WHERE key IN ({})".format(",".join("?" * len(part)))
+            summaries.update((row[0], tuple(row)[1:]) for row in self.db.execute(
+                "SELECT key, source_path, stat, workspace, updated, revision FROM sync_summaries" + listed, part))
+            skips.update((row[0], tuple(row)[1:]) for row in self.db.execute("SELECT key, source_path, stat FROM sync_skips" + listed, part))
+            bindings.update(row[0] for row in self.db.execute("SELECT key FROM metadata" + listed, bound))
+        return summaries, skips, bindings
 
     def save_sync_summaries(self, rows):
         with self.db:

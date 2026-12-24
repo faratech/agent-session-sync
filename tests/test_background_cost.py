@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -14,7 +15,7 @@ from unittest import mock
 
 from test_review_round import CliWorkspace
 from test_sync import IDS, Workspace
-from agent_session_sync import cli, discovery
+from agent_session_sync import cli, discovery, prune
 from agent_session_sync import engine as engine_module
 from agent_session_sync import store as store_module
 from agent_session_sync.io import normalized_workspace
@@ -241,6 +242,67 @@ class IdleScan(Workspace):
             engine.sync(days=None)
         self.assertGreater(counts[1][0], counts[0][0])
         self.assertEqual(counts[1][1], counts[0][1])
+
+    def test_conversations_that_are_gone_cost_a_sync_nothing(self):
+        """Prune keeps the rows of a conversation deleted with its directory: it may be on an unmounted disk."""
+        muse, sids = self.paths["muse"], [digit + IDS["muse"][1:] for digit in "abcdef"]
+        for sid in sids:
+            path = muse.parent.parent / sid / muse.name
+            path.parent.mkdir()
+            path.write_text(muse.read_text(encoding="utf-8").replace(IDS["muse"], sid), encoding="utf-8")
+        engine = self.engine(config={"routes": []})  # nothing is handed off: each row is one the scan asked for
+        read, listed = [], sorted(path.name for path in muse.parent.parent.iterdir())
+
+        def scanned():
+            engine.sync(days=None)
+            engine.store.db.commit()
+            del read[:]
+            engine.store.db.row_factory = lambda cursor, row: read.append(row) or sqlite3.Row(cursor, row)
+            try:
+                engine.scan(days=None, _summary_sources={})
+            finally:
+                engine.store.db.row_factory = sqlite3.Row
+            self.assertEqual(engine.errors, [])
+            return [sid for sid in listed if any(sid in str(value) for row in read for value in row)]
+        self.assertEqual(scanned(), listed)
+        with engine.store.db:
+            engine.store.db.executemany("INSERT INTO metadata VALUES (?, 'transfer')", [("binding:muse:" + sid,) for sid in sids[:2]])
+            engine.store.db.executemany("INSERT INTO sync_skips VALUES (?, 'gone', '[]')", [("muse:default:" + sid,) for sid in sids[2:4]])
+        for sid in sids:
+            shutil.rmtree(str(muse.parent.parent / sid))
+        self.assertEqual(prune.forget_missing(engine.store), 0)
+        self.assertEqual(engine.store.db.execute("SELECT count(*) FROM sync_summaries WHERE key LIKE 'muse:%'").fetchone()[0], len(listed))
+        self.assertEqual(scanned(), [IDS["muse"]])
+
+    def test_records_are_found_for_every_source_however_many_are_listed(self):
+        """SQLite limits the values of one statement, and refuses a name that is not valid Unicode."""
+        store = Store(self.state)
+        self.addCleanup(store.close)
+        sources = {"muse:default:" + str(n): "binding:muse:" + str(n) for n in range(2 * store_module.KEYS_PER_QUERY + 1)}
+        sources["muse:default:\udcff"] = "binding:muse:\udcff"
+        keys = list(sources)[:-1]
+        store.save_sync_summaries([(key, "path " + key, "[1]", "workspace", "updated", "revision") for key in keys[::2] + ["muse:default:gone"]])
+        store.save_sync_skips([(key, "path " + key, [1]) for key in keys[1::2] + ["muse:default:gone"]])
+        with store.db:
+            store.db.executemany("INSERT INTO metadata VALUES (?, 'transfer')", [(sources[key],) for key in keys[::3]] + [("binding:muse:gone",)])
+        summaries, skips, bindings = store.sync_records(sources)
+        self.assertEqual(summaries, {key: ("path " + key, "[1]", "workspace", "updated", "revision") for key in keys[::2]})
+        self.assertEqual(skips, {key: ("path " + key, "[1]") for key in keys[1::2]})
+        self.assertEqual(bindings, {sources[key] for key in keys[::3]})
+        self.assertEqual(store.sync_records({}), ({}, {}, set()))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "a file name that is not valid Unicode")
+    def test_a_name_that_is_not_unicode_leaves_the_other_sources_alone(self):
+        muse = self.paths["muse"]
+        odd = muse.parent.parent / os.fsdecode(b"\xff")
+        odd.mkdir()
+        (odd / muse.name).write_bytes(muse.read_bytes())
+        engine, adapter = self.engine(), self.adapters["muse"]
+        self.assertTrue(engine.sync(days=None))
+        self.assertEqual(len(engine.errors), 1, engine.errors)
+        with mock.patch.object(adapter, "read", wraps=adapter.read) as read:
+            self.assertEqual(engine.sync(days=None), [])
+        self.assertNotIn(str(muse), [call[0][0].path for call in read.call_args_list])
 
     def test_a_rollout_that_names_another_session_still_drops_its_summary(self):
         """Its parse replaces the one of that session, whose summary would no longer match the index."""

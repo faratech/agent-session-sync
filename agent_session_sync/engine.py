@@ -288,7 +288,6 @@ class Engine:
         self.skips = []
         use_summaries = _summary_sources is not None
         has_legacy_targets = use_summaries and self.store.db.execute("SELECT 1 FROM legacy_targets LIMIT 1").fetchone()
-        summaries, skips, bindings = self.store.sync_records() if use_summaries else ({}, {}, set())
         self.deferred_sources = []
         since = time.time() - days * 86400 if days is not None else 0
         project_key = normalized_workspace(project) if project else None
@@ -361,6 +360,9 @@ class Engine:
             except Exception as exc:  # a plugin's options need not serialize
                 self.errors.append("{}: {}: {}".format(endpoint, type(exc).__name__, exc))
                 continue
+            remembered = refs if use_summaries and builtin and not force else []
+            summaries, skips, bindings = self.store.sync_records(
+                {source_key(adapter, ref): "binding:{}:{}".format(endpoint, ref.native_id) for ref in remembered})
             for ref in refs:
                 try:
                     st = file_stat(ref.path)
