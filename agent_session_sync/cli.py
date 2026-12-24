@@ -18,7 +18,8 @@ from .blobs import archive_bytes, blob_dir, compact_archives, internalize, read_
 from .automation import entry_command, setup, shell_command, settings_path
 from .discovery import discover, load_config, state_dir
 from .engine import Engine, SyncSummary
-from .io import SyncError, atomic_write, json_bytes, loads, normalized_workspace, write_output, digest, resolved_workspace
+from .io import (SyncError, atomic_write, json_bytes, loads, normalized_workspace, write_output, digest, resolved_workspace,
+                 zstd_available, zstd_first_line)
 from .model import Session, markdown, imported_snapshot
 from .prune import DEFAULT_RETENTION_DAYS, delete_codex_copies, due as prune_due, mark_pruned, native_from, prune, retention_from
 from .render import DEFAULT_BUDGET, HOOK_OUTPUT_LIMITS, fits_hook_output, hook_output_limit, injection_output  # noqa: F401
@@ -406,7 +407,7 @@ def codex_delete(adapters):
             return False
         if str(home) not in references:
             references[str(home)] = codex_references(home)
-        if codex_thread_used(home, native_id, target, references[str(home)]):
+        if references[str(home)] is None or codex_thread_used(home, native_id, target, references[str(home)]):
             return False
         if check:
             return True  # a dry run asks only whether the copy could go
@@ -425,19 +426,28 @@ UUID_BYTES = re.compile(rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 
 
 def codex_references(home):
-    """Thread ids that a plain rollout's first record (its session_meta) names besides its own: a
-    fork names the thread it was forked from (history_base, forked_from_id). Over-inclusion only
-    keeps more threads. Compressed rollouts are not decompressed for this (Codex itself refuses
-    to delete a thread a fork depends on)."""
+    """Thread ids that a rollout's first record (its session_meta) names besides its own: a fork
+    names the thread it was forked from (history_base, forked_from_id), and Codex deletes that thread
+    although the fork needs it. Over-inclusion only keeps more threads. None: a rollout could not be
+    read, so any thread may be needed."""
     found = set()
     for folder in ("sessions", "archived_sessions"):
-        for path in (home / folder).glob("**/rollout-*.jsonl"):
-            try:
-                with path.open("rb") as stream:
-                    line = stream.readline(4 << 20)
-            except OSError:
+        for path in (home / folder).glob("**/rollout-*.jsonl*"):
+            if not path.name.endswith((".jsonl", ".jsonl.zst")):
                 continue
-            own = re.search(r"([0-9a-f-]{36})\.jsonl$", path.name)
+            try:
+                if path.suffix == ".zst":
+                    line = zstd_first_line(path, 4 << 20)
+                else:
+                    with path.open("rb") as stream:
+                        line = stream.readline(4 << 20)
+            except SyncError:
+                if zstd_available():
+                    continue  # damaged: Codex cannot read this thread either
+                return None
+            except OSError:
+                return None
+            own = re.search(r"([0-9a-f-]{36})\.jsonl", path.name)
             found.update(m.decode() for m in UUID_BYTES.findall(line) if not own or m.decode() != own.group(1))
     return found
 
@@ -480,8 +490,10 @@ def codex_thread_used(home, native_id, target, references=None):
             if any(column[1] == "attached_thread_parent_id" for column in db.execute("PRAGMA table_info(threads)")) and \
                     db.execute("SELECT 1 FROM threads WHERE attached_thread_parent_id=? LIMIT 1", (native_id,)).fetchone():
                 return True
-        if native_id in (codex_references(home) if references is None else references):
-            return True  # a fork depends on it
+        if references is None:
+            references = codex_references(home)
+        if references is None or native_id in references:
+            return True  # a fork depends on it, or may
         if history is not None:
             with contextlib.closing(sqlite3.connect(history.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
                 turns = db.execute("SELECT count(*) FROM thread_turns WHERE thread_id=?", (native_id,)).fetchone()[0]

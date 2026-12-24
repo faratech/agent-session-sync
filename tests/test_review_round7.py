@@ -17,6 +17,7 @@ from test_review_round2 import compress
 from test_review_round6 import grow_codex, strip_provenance
 from agent_session_sync import cli
 from agent_session_sync import engine as engine_module
+from agent_session_sync import io as io_module
 from agent_session_sync.discovery import validate_config
 from agent_session_sync.io import SyncError, read_records
 from agent_session_sync.prune import unchanged
@@ -162,6 +163,15 @@ class ForksAndSideChats(Workspace):
         fork.write_text(json.dumps({"type": "session_meta", "payload": {
             "id": fork_id, "history_base": {"thread_id": self.native_id}}}) + "\n", encoding="utf-8")
         self.assertTrue(self.used())
+        compressed = compress(fork)  # as Codex does once the fork is cold
+        self.assertTrue(self.used())
+        with mock.patch.object(io_module, "read_zstd_head", return_value=None):  # only the zstd command
+            self.assertTrue(self.used())
+        compressed.write_bytes(b"damaged")  # lost to Codex too: it holds nothing back
+        self.assertFalse(self.used())
+        with mock.patch.object(cli, "zstd_first_line", side_effect=SyncError("no zstd decoder")), \
+                mock.patch.object(cli, "zstd_available", return_value=False):  # nobody can tell
+            self.assertTrue(self.used())
 
 
 class TornRecoveryChargesRealWork(Workspace):

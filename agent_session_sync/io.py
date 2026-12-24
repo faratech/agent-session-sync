@@ -455,6 +455,24 @@ def read_zstd_head(path, stream, size, line=False):
         raise SyncError("cannot decompress {}: {}".format(path, exc))
 
 
+def zstd_first_line(path, size):
+    """The first line (at most size bytes) of a zstd file, with whichever decoder there is."""
+    with Path(path).open("rb") as stream:
+        line = read_zstd_head(path, stream, size, line=True)
+        if line is not None:
+            return line
+        command = find_program("zstd")
+        if command is None:
+            raise SyncError("no zstd decoder for " + str(path))
+        import subprocess
+        with subprocess.Popen([command, "-dc"], stdin=stream, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
+            try:
+                return process.stdout.readline(size)
+            finally:
+                process.kill()
+
+
 def zstd_available():
     """Whether some zstd decoder exists here (checked once per process)."""
     if not _ZSTD:
