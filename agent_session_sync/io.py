@@ -382,7 +382,7 @@ def decode_line(path, number, chunk, last):
         if found and cut is None:
             return found, None, notes
         return found, None, (notes if found else []) + ["incomplete trailing record deferred"]
-    if not found and cut is None:
+    if not found and cut is None and not notes:
         raise error
     return found, cut, notes
 
@@ -803,6 +803,9 @@ def cut_short(line, exc):
 # What can stand between the records of one line, and how a record starts.
 PADDING = re.compile("[ \t\r\0]*")
 RECORD_START = re.compile(r'\{\s*"')
+FIRST_KEY = re.compile(r'\{\s*"([^"\\]*)"')
+# One of these is in every record of a conversation, whatever harness wrote it.
+RECORD_STAMPS = ("uuid", "timestamp", "recorded_at", "created_at")
 # What a cut record can leave from the place where its JSON fails up to the cut.
 TORN_TOKEN = re.compile(PARTIAL_TOKEN.pattern + r"|\\?(?:u[0-9a-fA-F]{0,4})?")
 
@@ -825,12 +828,45 @@ def next_start(line, position, failed):
     return match.start(), failed is not None and bool(TORN_TOKEN.fullmatch(line[failed:match.start()].rstrip(" \t\r\x00")))
 
 
+def decoding_work(exc, position, end):
+    """The characters it took to find a JSON error from position on: an unterminated string is scanned
+    to the end of the line, and creating the error scans the line up to it."""
+    return (end if exc.msg.startswith("Unterminated string") else max(exc.pos, position + 1)) - position + exc.pos // 32
+
+
+def last_value(decoder, line, position, failed, budget):
+    """((offset, whether it is a record by its keys) of the object that a cut record at position has right
+    before its JSON fails, or None; the work done, which ends at about budget).
+
+    A record that was cut just before a value seems to have the next record as that value. A record has a
+    stamp and the key that the cut one starts with; the messages and payloads inside records lack one or both.
+    """
+    start, stop, work = position + 1, position + len(line[position:failed].rstrip(" \t\r")), 0
+    while line[stop - 1] == "}" and work <= budget:
+        match = RECORD_START.search(line, start, stop)
+        if match is None:
+            break
+        try:
+            value, after = decoder.raw_decode(line, match.start())
+        except (ValueError, RecursionError) as exc:  # it holds the place of the cut itself
+            work += decoding_work(exc, match.start(), len(line)) if isinstance(exc, json.JSONDecodeError) else stop - match.start()
+            start = match.start() + 1
+            continue
+        work += after - match.start()
+        if after == stop:
+            first = FIRST_KEY.match(line, position)
+            return (match.start(), first is not None and first.group(1) in value and any(key in value for key in RECORD_STAMPS)), work
+        start = after
+    return None, work
+
+
 def complete_records(line):
     """The complete records on a damaged line, in order: ([(object, start, stop)], how many of them
     follow a dropped fragment (None: nothing was dropped), the JSON error of a record cut short at
     the end or None). None when the line is one cut record, or malformed in another way.
 
-    An object that can be a value inside a cut record is taken for one: nothing tells them apart.
+    An object that can be a value inside a cut record is taken for one, as a single cut record can also be
+    one that is still being written. After another fragment on the line its keys decide, see last_value.
     """
     decoder, end = json.JSONDecoder(), len(line.rstrip(" \t\r\x00"))
     position = PADDING.match(line).end()
@@ -843,14 +879,21 @@ def complete_records(line):
     while position < end:
         if work > bound:
             return None
-        error = failed = None
+        if joined and kept and line[position] == ",":
+            # Nothing is open after a complete record, so the comma is what is left between it and the next one.
+            following = RECORD_START.match(line, PADDING.match(line, position + 1).end())
+            if following is not None:
+                position, successors = following.start(), successors or 0
+        error = failed = held = None
         deep = False
         try:
             value, stop = decoder.raw_decode(line, position)
         except json.JSONDecodeError as exc:
             error, failed = exc, max(exc.pos, position + 1)
-            # An unterminated string was scanned to the end; creating the error scans the line up to it.
-            work += (end if exc.msg.startswith("Unterminated string") else failed) - position + failed // 32
+            work += decoding_work(exc, position, end)
+            if successors is not None:
+                held, cost = last_value(decoder, line, position, failed, bound - work)
+                work += cost
         except (ValueError, RecursionError) as exc:
             deep = isinstance(exc, RecursionError)
             work += end - position
@@ -865,10 +908,15 @@ def complete_records(line):
                 continue
             failed = stop
         joined, following = False, position
+        if held is not None and held[1]:
+            position, nested = held[0], False
+            continue
         while True:
             found = next_start(line, following, failed) if failed is None or failed < end else None
             if found is None:
                 cut = torn and error is not None and line[position] == "{" and cut_short(line, error)
+                if cut and held is not None:
+                    return kept, successors, None  # dropped like the fragment before it, not refused if nothing follows
                 return (kept, successors, error) if cut and (kept or successors is not None) else None
             following, certain = found
             before = following - 1
@@ -901,8 +949,9 @@ def salvage(line, bad, issues, number):
     except RecursionError:
         return None  # nested too deeply to be a record; refused like any invalid line
     if successors is not None:
-        issues.append("torn record at line {} dropped; {}".format(
-            number, "its complete successor was kept" if successors == 1 else "the complete records beside it were kept"))
+        if kept or cut is None:  # else all there is to say is that a record was cut short, see parse_lines
+            issues.append("torn record at line {} dropped".format(number) + (
+                "" if not kept else "; its complete successor was kept" if successors == 1 else "; the complete records beside it were kept"))
     elif len(kept) > 1:
         issues.append("{} records joined on line {} were split".format("two" if len(kept) == 2 else len(kept), number))
     elif cut is None:

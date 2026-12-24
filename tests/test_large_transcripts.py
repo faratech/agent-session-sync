@@ -91,15 +91,69 @@ class SeveralRecordsOnOneLine(Workspace):
             with self.subTest(broken=broken), self.assertRaisesRegex(SyncError, "invalid JSON"):
                 self.read_line(broken)
 
+    def test_a_record_after_two_cut_ones_is_kept_although_the_second_could_hold_it(self):
+        stamped = [line("user", n, timestamp="2026-10-15T10:00:00Z", message={"content": [{"type": "text", "text": "x"}]}) for n in (1, 2)]
+        cut, torn = b'{"type":"x","m":"cut in te', "torn record at line 2 dropped"
+        for second in (b'{"type":', b'{"type":"x","m":', b'{"type":"x","m":[', b'{"type":"x","m":{"a":[1, '):
+            with self.subTest(second=second):
+                for end in (b"\n" + line("user", 99) + b"\n", b"\n", b""):  # as the last line, too
+                    self.assertEqual(self.read_line(cut, second, stamped[0], end=end), ([1], [torn + "; its complete successor was kept"]))
+                self.assertEqual(self.read_line(self.A, cut, second, stamped[1])[0], [1, 2])
+                self.assertEqual(self.read_line(cut, second, stamped[0], stamped[1])[0], [1, 2])
+                self.assertEqual(self.read_line(cut, second, stamped[0], b"\0", cut, second, stamped[1])[0], [1, 2])
+                # One cut alone can be a record that is still being written. It is judged as before.
+                self.assertEqual(self.read_line(second, stamped[0]), ([], ["record cut short at line 2 dropped; later records were kept"]))
+                self.assertEqual(self.read_line(second, stamped[0], end=b""), ([], ["incomplete trailing record deferred"]))
+        # What a record does hold has no time, or not the key its record starts with. That one is dropped, and the line is not refused for it.
+        for value in (b'{"n":7}', b'{"type":"text","n":7}', b'{"n":7,"timestamp":"t","message":{"content":[{"n":8}]}}'):
+            for end in (b"\n" + line("user", 99) + b"\n", b"\n"):
+                with self.subTest(value=value, end=end):
+                    self.assertEqual(self.read_line(cut, b'{"type":"x","m":{"a":', value, end=end), ([], [torn]))
+                    self.assertEqual(self.read_line(self.A, cut, b'{"type":"x","m":', value, end=end),
+                                     ([1], [torn + "; the complete records beside it were kept"]))
+
+    def test_a_line_of_fragments_alone_is_not_said_to_hold_complete_records(self):
+        cut = b'{"type":"x","m":"cut in te'
+        for parts in ((cut, cut), (cut, cut, cut), (b"\0\0", cut)):
+            with self.subTest(parts=parts):
+                self.assertEqual(self.read_line(*parts), ([], ["record cut short at line 2 dropped; later records were kept"]))
+
+    def test_records_joined_by_commas_are_all_kept(self):
+        torn, more = "torn record at line 2 dropped; ", line("user", 4)
+        for comma in (b",", b", ", b" ,\0"):
+            with self.subTest(comma=comma):
+                # Two were kept before, with this text, which is part of the revision.
+                self.assertEqual(self.read_line(self.A, comma, self.B), ([1, 2], [torn + "its complete successor was kept"]))
+                self.assertEqual(self.read_line(self.A, comma, self.B, comma, self.C), ([1, 2, 3], [torn + "the complete records beside it were kept"]))
+                self.assertEqual(self.read_line(comma.join((self.A, self.B, self.C, more)))[0], [1, 2, 3, 4])
+                self.assertEqual(self.read_line(self.A, self.B, comma, self.C, comma, more)[0], [1, 2, 3, 4])
+                self.assertEqual(self.read_line(self.A, comma, self.B, comma, b'{"type":"x","m":"cut')[0], [1, 2])
+        self.assertEqual(self.read_line(b",", self.A, b",", self.B)[0], [2])  # what is before the first comma can hold both
+        for broken in (self.A + b",", self.A + b"," + self.B + b"]}", self.A + b"," + self.B + b",text", b"[" + self.A + b"," + self.B + b"]"):
+            with self.subTest(broken=broken), self.assertRaisesRegex(SyncError, "invalid JSON|expected object"):
+                self.read_line(broken)
+
+    def test_the_search_for_a_record_in_a_cut_one_is_bounded(self):
+        deep = '{"type":' * 300
+        text = deep + '{"type":"user","uuid":"u","m":"' + "x" * 10000 + '"}'
+        found, _ = io_module.last_value(json.JSONDecoder(), text, 0, len(text), 1000 * len(text))
+        self.assertEqual(found, (len(deep), True))
+        found, work = io_module.last_value(json.JSONDecoder(), text, 0, len(text), len(text))
+        self.assertIsNone(found)
+        self.assertLess(work, 3 * len(text))
+
     def test_recovery_work_is_bounded(self):
-        for piece in (b'{"type":"x","m":"cut', b'{"a":[' * 500, b'{"', b',{"a":' * 200 + b"1" + b"}" * 200, b'{"n":1}'):
-            with self.subTest(piece=piece[:20]):
-                started = time.monotonic()
-                try:
-                    self.read_line(b'{"type":"x",', piece * ((1 << 19) // len(piece)))
-                except (SyncError, KeyError):
-                    pass
-                self.assertLess(time.monotonic() - started, 20)
+        deep = b'{"type":' * 300 + b'{"b":1}'
+        for piece in (b'{"type":"x","m":"cut', b'{"a":[' * 500, b'{"', b',{"a":' * 200 + b"1" + b"}" * 200, b'{"n":1}', b',{"n":1}',
+                      b'{"type":{"b":1}', deep, b'{"type":["' + b'{"b":1},' * 1000 + b'"]'):
+            for start in (b'{"type":"x",', line("user", 1), b'{"type":"cut{"type":'):
+                with self.subTest(piece=piece[:20], start=start):
+                    started = time.monotonic()
+                    try:
+                        self.read_line(start, piece * ((1 << 18) // len(piece)))
+                    except (SyncError, KeyError):
+                        pass
+                    self.assertLess(time.monotonic() - started, 20)
 
     def test_a_claude_turn_joined_between_two_others_reaches_the_session(self):
         path = self.paths["claude"]
