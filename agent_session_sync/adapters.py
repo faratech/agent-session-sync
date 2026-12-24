@@ -258,7 +258,7 @@ class Codex(Adapter):
 NEW_ROOT = re.compile(rb'"parentUuid"\s*:\s*null')
 # Claude Code's own user records for a turn the user stopped.
 INTERRUPTED = ("[Request interrupted by user]", "[Request interrupted by user for tool use]")
-SESSION_START = re.compile(rb'"session\.start"')
+SESSION_START = re.compile(rb'"session\.(?:start|resume)"')
 
 
 class Claude(Adapter):
@@ -676,7 +676,8 @@ class Copilot(Adapter):
     format_name = "persisted session events (user.message / assistant.message)"
 
     def keeps_workspace(self, path, size):
-        # The latest session.start names the workspace; a resume from another directory appends one.
+        # The latest session.start or session.resume names the workspace; a resume from another
+        # directory appends one.
         return not appended_matches(path, size, SESSION_START)
 
     def discover(self):
@@ -691,15 +692,21 @@ class Copilot(Adapter):
                 continue
             data = record.get("data") or {}
             kind = record.get("type")
-            if kind == "session.start":
+            if kind in ("session.start", "session.resume"):
                 context = data.get("context") or {}
-                # A resumed session can start again without its context; keep what is known.
+                # A resumed session can be recorded without its context; keep what is known.
                 session.workspace = context.get("cwd") or data.get("cwd") or session.workspace
                 session.branch = context.get("branch") or session.branch
             elif kind in ("user.message", "assistant.message"):
                 value = text(data.get("content", ""))
-                if kind == "user.message" and value.startswith(("<skill-context", "<system-reminder>")):
-                    continue
+                if kind == "user.message":
+                    source = str(data.get("source") or "")
+                    # Messages the CLI, a hook or a skill wrote. Another agent's message is one too,
+                    # unless it opens the session: then it is the only account of the task.
+                    if (value.startswith(("<skill-context", "<system-reminder>")) or data.get("isAutopilotContinuation") is True
+                            or source == "system" or source.startswith("skill-")
+                            or source.startswith("agent-") and any(e.kind == "user" for e in session.events)):
+                        continue
                 self.add(session, record, kind.split(".")[0], value)
                 for attachment in data.get("attachments") or []:
                     self.add(session, record, "attachment", attachment.get("path", "attachment"), data=attachment)

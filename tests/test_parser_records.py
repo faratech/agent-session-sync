@@ -284,5 +284,53 @@ class MuseRecords(RecordCase):
                          [("", "c1", {"output": ""}), ("a", "c2", {})])
 
 
+class CopilotRecords(RecordCase):
+    def user(self, content, **data):
+        return {"type": "user.message", "timestamp": "2026-10-15T10:00:00Z", "data": dict(data, content=content)}
+
+    def test_messages_of_the_harness_are_not_user_turns(self):
+        # Issue #170
+        session = self.parse("copilot", [
+            self.user("Fix the login bug."),
+            self.user("Notification from a hook.", source="system"),
+            self.user("Skill instructions.", source="skill-review"),
+            self.user("Report of a subagent.", source="agent-1"),
+            self.user("Keep going.", isAutopilotContinuation=True),
+            self.user("", isAutopilotContinuation=True, transformedContent="Keep going."),
+            self.user("Now add a test.", source="user"),
+            self.user("/review", source="command-1"),
+            self.user("Nightly check.", source="schedule-1"),
+            self.user("On push.", source="automation-1"),
+        ])
+        self.assertEqual([e.text for e in session.events],
+                         ["Fix the login bug.", "Now add a test.", "/review", "Nightly check.", "On push."])
+        # A session another agent opened keeps that message: it is the only statement of the task.
+        session = self.parse("copilot", [
+            self.user("Review the parser.", source="agent-1"), self.user("Also the renderer.", source="agent-1")])
+        self.assertEqual(self.events(session), [("user", "Review the parser.")])
+
+    def test_a_resume_in_another_directory_moves_the_session(self):
+        # Issue #171: a resume is recorded as session.resume, not as a second session.start.
+        other = self.base / "other-project"
+        other.mkdir()
+        engine = self.engine()
+        engine.scan(days=None)
+        path, adapter = self.paths["copilot"], self.adapters["copilot"]
+        size = path.stat().st_size
+        self.append(path, {"type": "session.context_changed", "timestamp": "2026-10-15T11:00:00Z",
+                           "data": {"cwd": str(other), "branch": "side"}})
+        self.assertTrue(adapter.keeps_workspace(path, size))
+        self.assertEqual(self.read("copilot").workspace, str(self.project))
+        self.append(path, {"type": "session.resume", "timestamp": "2026-10-15T11:00:01Z",
+                           "data": {"context": {"cwd": str(other), "branch": "dev"}}})
+        self.assertFalse(adapter.keeps_workspace(path, size))
+        session = self.read("copilot")
+        self.assertEqual((session.workspace, session.branch), (str(other), "dev"))
+        self.assertEqual([s.key for s in engine.scan(project=str(other), days=None)], [session.key])
+        # A resume recorded without its context keeps what is known.
+        self.append(path, {"type": "session.resume", "timestamp": "2026-10-15T11:00:02Z", "data": {}})
+        self.assertEqual(self.read("copilot").workspace, str(other))
+
+
 if __name__ == "__main__":
     unittest.main()
