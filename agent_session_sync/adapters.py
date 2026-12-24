@@ -249,6 +249,8 @@ class Codex(Adapter):
 
 
 NEW_ROOT = re.compile(rb'"parentUuid"\s*:\s*null')
+# Claude Code's own user records for a turn the user stopped.
+INTERRUPTED = ("[Request interrupted by user]", "[Request interrupted by user for tool use]")
 SESSION_START = re.compile(rb'"session\.start"')
 
 
@@ -346,6 +348,9 @@ class Claude(Adapter):
             if record["type"] == "user" and (record.get("origin") or {}).get("kind") == "task-notification":
                 # Harness-injected background task notices are not things the user said.
                 continue
+            if record.get("isApiErrorMessage") is True:
+                # The CLI's own text (a login or limit error), not a reply of the model.
+                continue
             message = record.get("message") or {}
             content = message.get("content", "")
             blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
@@ -357,7 +362,8 @@ class Claude(Adapter):
                 value = text(pending)
                 if record["type"] == "user" and value.startswith("<command-name>"):
                     value = slash_command(value) or value
-                if value and not (record["type"] == "user" and value.startswith(("<command-name>", "<local-command", "<system-reminder>", "<task-notification>"))):
+                if value and not (record["type"] == "user" and (value in INTERRUPTED or value.startswith(
+                        ("<command-name>", "<local-command", "<system-reminder>", "<task-notification>")))):
                     self.add(session, record, record["type"], value)
                     if record.get("isCompactSummary"):
                         summaries.add(value)

@@ -6,6 +6,7 @@ import unittest
 
 from test_sync import IDS, Workspace
 from agent_session_sync.adapters import SessionRef
+from agent_session_sync.render import compact
 
 
 class RecordCase(Workspace):
@@ -70,6 +71,53 @@ class ClaudeRecords(RecordCase):
             ("user", "Audit the parser."), ("user", "The page looks like this."), ("attachment", "image"),
             ("attachment", "image"), ("assistant", "I see it.")])
         self.assertEqual(session.events[2].data, image)
+
+    def tool_steps(self, count):
+        """Tool calls whose results fill a bounded context."""
+        for index in range(count):
+            yield "assistant", [{"type": "tool_use", "id": "t%d" % index, "name": "Bash", "input": {"command": "make"}}]
+            yield "user", [{"type": "tool_result", "tool_use_id": "t%d" % index, "content": "x" * 3000}]
+
+    def context(self, session):
+        return compact(session, "transcript.md", "00000000-0000-4000-8000-000000000000")[0]
+
+    def test_an_api_error_record_is_not_a_reply(self):
+        # Issue #158: the CLI writes login and limit errors as assistant records.
+        error = ("assistant", [{"type": "text", "text": "Please run /login"}], {"isApiErrorMessage": True})
+        session = self.claude(("user", "Audit the parser."), ("assistant", "It is sound.", {"isApiErrorMessage": False}), error)
+        self.assertEqual(self.events(session), [("user", "Audit the parser."), ("assistant", "It is sound.")])
+        # The record still links the turns around it.
+        session = self.claude(("user", "Audit the parser."), error, ("user", "Try again."), ("assistant", "It is sound."))
+        self.assertEqual(self.events(session), [
+            ("user", "Audit the parser."), ("user", "Try again."), ("assistant", "It is sound.")])
+
+    def test_a_session_of_api_errors_alone_is_not_handed_off(self):
+        # Issue #158
+        self.write_records(self.paths["claude"], self.chain(
+            ("user", "Host text.", {"isMeta": True}), ("assistant", "Please run /login", {"isApiErrorMessage": True})))
+        engine = self.engine()
+        engine.sync(days=None)
+        self.assertEqual(engine.errors, [])
+        self.assertIsNone(engine.store.previous(self.read("claude").key, "codex"))
+        self.assertIsNotNone(engine.store.previous(self.read("muse").key, "codex"))
+
+    def test_interruption_markers_are_not_user_turns(self):
+        # Issue #160
+        for marker in ("[Request interrupted by user]", "[Request interrupted by user for tool use]"):
+            with self.subTest(marker=marker):
+                session = self.claude(("user", "Fix the slow test."), *self.tool_steps(20),
+                                      ("user", [{"type": "text", "text": marker}]))
+                self.assertEqual([e.text for e in session.events if e.kind == "user"], ["Fix the slow test."])
+                self.assertIn("user: Fix the slow test.", self.context(session))
+                # A tool result beside the marker stays, and so does a message that quotes it.
+                session = self.claude(
+                    ("user", "Fix the slow test."),
+                    ("assistant", [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]),
+                    ("user", [{"type": "tool_result", "tool_use_id": "t1", "content": "partial"}, {"type": "text", "text": marker}]),
+                    ("user", "What does " + marker + " mean?"))
+                self.assertEqual(self.events(session), [
+                    ("user", "Fix the slow test."), ("tool_call", ""), ("tool_result", "partial"),
+                    ("user", "What does " + marker + " mean?")])
 
 
 if __name__ == "__main__":
