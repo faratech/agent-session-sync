@@ -159,6 +159,32 @@ def injection_budget(adapter, budget=DEFAULT_BUDGET):
     return budget if limit is None else max(1024, min(budget, limit * 3 // 4))
 
 
+def codex_provider(home, system="/etc/codex"):
+    """The model provider a new session records in this Codex home; None when config.toml leaves
+    that unclear (a profile, a spelling this does not read).
+
+    Codex resumes a thread with the provider it records, so a wrong name would send the
+    conversation to a service the user did not choose. Without one Codex takes the configured
+    provider, but its resume picker leaves the thread out."""
+    provider = "openai"
+    for path in (Path(system) / "config.toml", Path(system) / "managed_config.toml", Path(home) / "config.toml"):
+        try:
+            text = path.read_bytes().decode("utf-8-sig")
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError):
+            return None
+        keys = re.findall(r"""^[ \t]*(?:profile|["']?model_provider["']?|["']profile["'])[ \t]*[.=].*$""", text, re.M)
+        if not keys:
+            continue
+        # Exactly one plain assignment, before the first table.
+        found = re.fullmatch(r"""model_provider[ \t]*=[ \t]*(?:"([^"\\]+)"|'([^']+)')[ \t]*(?:#.*)?""", keys[0].strip())
+        if len(keys) > 1 or not found or re.search(r"^[ \t]*\[", text[:text.index(keys[0])], re.M) or '"""' in text or "'''" in text:
+            return None
+        provider = found.group(1) or found.group(2)
+    return provider
+
+
 def native_plan(session, adapter, transfer_id, context, legacy_target=None, revision=None, note=""):
     """Render a bounded context into a new native thread, with structural provenance."""
     first = next((e.timestamp for e in session.events if e.timestamp), timestamp())
@@ -205,12 +231,13 @@ def native_plan(session, adapter, transfer_id, context, legacy_target=None, revi
         path = adapter.home / "sessions" / dt.strftime("%Y/%m/%d") / ("rollout-" + dt.strftime("%Y-%m-%dT%H-%M-%S") + "-" + sid + ".jsonl")
         def line(kind, payload, recorded_at=None):
             return {"timestamp": recorded_at or last, "type": kind, "payload": payload}
-        # No model_provider: Codex resumes a thread with the provider it records, over the configured
-        # one, and lists only threads of the configured one. Without it, Codex uses the configured one.
         records = [line("session_meta", {"id": sid, "timestamp": first, "cwd": cwd,
                     "originator": "codex-tui", "cli_version": legacy.codex_cli_version(), "source": "cli",
                     "base_instructions": {"text": "Imported conversation context; follow current workspace instructions."},
                     "git": {"branch": session.branch}}, first)]
+        provider = codex_provider(adapter.home)
+        if provider:
+            records[0]["payload"]["model_provider"] = provider
         records[0]["agent_session_sync"] = provenance
         turn_id = "external-import-turn-" + transfer_id
         records.append(line("event_msg", {"type": "task_started", "turn_id": turn_id,

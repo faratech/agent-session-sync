@@ -143,10 +143,11 @@ class NativeResumeSmoke(Workspace):
                    GEMINI_API_KEY="offline-fixture", GOOGLE_GEMINI_BASE_URL=endpoint,
                    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1", NO_COLOR="1")
         source = self.read("muse")
-        item = self.engine().handoff(source, name)
-        if name == "codex":
+        if name == "codex":  # before the handoff: an import records the configured provider
             config = self.adapters["codex"].home / "config.toml"
             config.write_text('model="fixture"\nmodel_provider="fixture"\n[model_providers.fixture]\nname="Fixture"\nbase_url="' + endpoint + '/v1"\nwire_api="responses"\nrequires_openai_auth=false\n', encoding="utf-8")
+        item = self.engine().handoff(source, name)
+        if name == "codex":
             command = [executable, "exec", "resume", item["native_id"], "Fixture continuation.", "--skip-git-repo-check", "--json"]
         elif name == "claude":
             command = [executable, "--bare", "--resume", item["native_id"], "--model", "fixture", "-p", "Fixture continuation.", "--output-format", "json", "--tools", ""]

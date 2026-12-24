@@ -262,12 +262,24 @@ class TransferTests(Workspace):
         for path, data in files.items():
             self.assertEqual(Path(path).read_bytes(), data)
 
-    def test_a_codex_import_leaves_the_provider_to_codex(self):
-        """Codex resumes a thread with the provider it records, over the one the user configured."""
-        item = self.engine().handoff(self.read("muse"), "codex")
-        meta = json.loads(Path(item["target"]).read_text(encoding="utf-8").splitlines()[0])
-        self.assertEqual(meta["type"], "session_meta")
-        self.assertNotIn("model_provider", meta["payload"])
+    def test_a_codex_import_records_the_provider_codex_is_configured_with(self):
+        """Codex resumes a thread with the provider it records, and lists only those of the configured one."""
+        config = self.adapters["codex"].home / "config.toml"
+        engine = self.engine()
+        table = '\n[model_providers.local]\nname = "Local"\nbase_url = "http://127.0.0.1:9/v1"\n'
+        for text, expected in ((None, "openai"), ('model = "x"\n' + table, "openai"), ('model_provider = "local"  # mine\n' + table, "local"),
+                               ("\ufeffmodel = 'x'\r\nmodel_provider='local'\r\n", "local"),
+                               # Not certain which one Codex takes: none is recorded.
+                               ('profile = "work"\n' + table, None), ('[profiles.work]\nmodel_provider = "local"\n', None),
+                               ('model_provider = "lo\\u0063al"\n', None), ('"model_provider" = "local"\n', None),
+                               ('notes = """\nmodel_provider = "local"\n"""\n', None), (b"\xff\xfe", None)):
+            with self.subTest(text=text):
+                if text is not None:
+                    config.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+                _, files = engine.plan(self.read("muse"), "codex")
+                meta = next(json.loads(data.splitlines()[0]) for path, data in files.items() if "rollout-" in path)
+                self.assertEqual(meta["type"], "session_meta")
+                self.assertEqual(meta["payload"].get("model_provider"), expected)
 
     def test_native_continuation_returns_as_linked_branch_without_rewriting(self):
         engine = self.engine()
