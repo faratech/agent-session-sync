@@ -134,8 +134,9 @@ regression test in `tests/test_issue_regressions.py` or `tests/test_parser_recor
   subagent reports) are tool results, other system messages are skipped.
 - Copilot: `session.resume`, like `session.start`, names the workspace and branch
   (`session.context_changed` does not move a session); `user.message` events with
-  `isAutopilotContinuation`, or a `source` of `system` or `skill-*`, are skipped,
-  and those of `agent-*` too once the session has a user turn.
+  `isAutopilotContinuation`, or a `source` of `system`, `skill-*`,
+  `instruction-discovery*` or `*-continuation`, are skipped, and those of
+  `agent-*` too once the session has a user turn.
 - All JSONL: a record torn by an interleaved writer, or cut short by a crash
   before the writer continued (including NUL padding), is dropped with a session
   issue; lone UTF-16 surrogates are replaced with U+FFFD.

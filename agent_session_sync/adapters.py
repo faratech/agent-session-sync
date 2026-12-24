@@ -861,8 +861,10 @@ class Copilot(Adapter):
             if kind in ("session.start", "session.resume"):
                 context = data.get("context") or {}
                 # A resumed session can be recorded without its context; keep what is known.
-                session.workspace = context.get("cwd") or data.get("cwd") or session.workspace
-                session.branch = context.get("branch") or session.branch
+                cwd = context.get("cwd") or data.get("cwd") or session.workspace
+                # Another directory without a branch is outside git: the branch before is another project's.
+                session.branch = context.get("branch") or (session.branch if cwd == session.workspace else "")
+                session.workspace = cwd
             elif kind in ("user.message", "assistant.message"):
                 value = text(data.get("content", ""))
                 if kind == "user.message":
@@ -870,7 +872,7 @@ class Copilot(Adapter):
                     # Messages the CLI, a hook or a skill wrote. Another agent's message is one too,
                     # unless it opens the session: then it is the only account of the task.
                     if (value.startswith(("<skill-context", "<system-reminder>")) or data.get("isAutopilotContinuation") is True
-                            or source == "system" or source.startswith("skill-")
+                            or source == "system" or source.startswith(("skill-", "instruction-discovery")) or source.endswith("-continuation")
                             or source.startswith("agent-") and any(e.kind == "user" for e in session.events)):
                         continue
                 self.add(session, record, kind.split(".")[0], value)

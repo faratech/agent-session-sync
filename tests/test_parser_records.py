@@ -304,6 +304,8 @@ class CopilotRecords(RecordCase):
             self.user("Fix the login bug."),
             self.user("Notification from a hook.", source="system"),
             self.user("Skill instructions.", source="skill-review"),
+            self.user("\n<system_reminder>\nCustom instructions from web/AGENTS.md.\n</system_reminder>", source="instruction-discovery"),
+            self.user("Please continue from where you left off.", source="thinking-exhausted-continuation"),
             self.user("Report of a subagent.", source="agent-1"),
             self.user("Keep going.", isAutopilotContinuation=True),
             self.user("", isAutopilotContinuation=True, transformedContent="Keep going."),
@@ -339,7 +341,15 @@ class CopilotRecords(RecordCase):
         self.assertEqual([s.key for s in engine.scan(project=str(other), days=None)], [session.key])
         # A resume recorded without its context keeps what is known.
         self.append(path, {"type": "session.resume", "timestamp": "2026-10-15T11:00:02Z", "data": {}})
-        self.assertEqual(self.read("copilot").workspace, str(other))
+        session = self.read("copilot")
+        self.assertEqual((session.workspace, session.branch), (str(other), "dev"))
+        # Nor does one in the same directory without a branch, as when git could not be asked.
+        self.append(path, {"type": "session.resume", "timestamp": "2026-10-15T11:00:03Z", "data": {"context": {"cwd": str(other)}}})
+        self.assertEqual(self.read("copilot").branch, "dev")
+        # A directory outside git has no branch, and not the one of the directory before it.
+        self.append(path, {"type": "session.resume", "timestamp": "2026-10-15T11:00:04Z", "data": {"context": {"cwd": str(self.project)}}})
+        session = self.read("copilot")
+        self.assertEqual((session.workspace, session.branch), (str(self.project), ""))
 
 
 if __name__ == "__main__":
