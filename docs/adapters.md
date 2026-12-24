@@ -35,6 +35,12 @@ A configured executable receives one JSON request on stdin and returns one JSON
 response on stdout. Both include `protocol_version: 1`. Nonzero exit, invalid
 output, and timeout are errors. Diagnostics belong on stderr.
 
+While a start hook prepares its context, all external adapters together get 10 seconds,
+whatever their `timeout`; the next scheduled sync hands their sessions off as usual.
+Sessions whose `path` is not a file are matched against `--days` by their newest event,
+and one without timestamps is always in scope. An adapter without a `home` has no
+sessions of its own and is only a destination.
+
 ```json
 {
   "adapters": {

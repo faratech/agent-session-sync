@@ -96,10 +96,11 @@ Discovery searches `PATH`, common user installations, npm/pnpm and Cargo
 locations, Homebrew, and Windows npm, Scoop, WinGet, and App Paths. Windows
 `.exe`, `.cmd`, and `.bat` launchers are recognized.
 
-The private `discovery.json` cache lives in the state directory. Version probes
-are reused for 24 hours. Executable, `PATH`/`PATHEXT`, and profile changes
-invalidate it. Missing and newly installed binaries are checked every run.
-Dry runs don't run version probes or write the cache.
+Every run looks for the executables, so newly installed and removed ones are
+noticed at once. Only `doctor`, `discover` and `--refresh` ask them for their
+version; a hook never waits for that. The versions are reused for 24 hours from the
+private `discovery.json` in the state directory, until an executable, `PATH`/`PATHEXT`
+or a profile changes. Dry runs don't run version probes or write the cache.
 
 ```sh
 agent-session-sync doctor --refresh

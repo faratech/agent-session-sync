@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .adapters import BUILTINS, PARSER_VERSION, SessionRef, WORKSPACE_UNKNOWN, choose_title
+from .adapters import BUILTINS, CommandAdapter, PARSER_VERSION, SessionRef, WORKSPACE_UNKNOWN, choose_title
 from .blobs import Blob, archive_bytes, blob_dir, internalize, read_archive, write_blob
 from .io import SyncError, atomic_write, digest, json_bytes, loads, normalized_workspace, resolved_workspace, SharedArtifact, atomic_share, zstd_available
 from .model import Session, Event, identity, markdown, instant
@@ -32,6 +32,15 @@ def prefix_match(selector, key, native_id):
 # its full document is not cached and its snapshots are rate-limited.
 HOT_BYTES = 32 * 1024 * 1024
 HOT_SECONDS = 120
+# Snapshots of one that large are rate-limited until it has been quiet this long. A long tool
+# call or model turn pauses the writes for minutes, so HOT_SECONDS would end the limit too soon.
+QUIET_SECONDS = 600
+# What all external adapters together may take while a start hook waits for its context.
+INJECTION_ADAPTER_SECONDS = 10
+
+
+def large(stat):
+    return bool(stat) and stat.st_size >= HOT_BYTES
 
 
 def hot(stat, now=None):
@@ -211,6 +220,13 @@ class Engine:
                 spellings[value] = normalized_workspace(value)
             return spellings[value]
 
+        # timedelta, not fromtimestamp: a window reaching before 1970 must not raise (Windows),
+        # and one reaching before year 1 (or infinite) has no lower bound.
+        try:
+            oldest = EPOCH + timedelta(seconds=since) if days is not None else None
+        except (OverflowError, ValueError):
+            # Past year 9999 nothing is new enough (as for native files); before year 1, everything is.
+            oldest = datetime.max.replace(tzinfo=timezone.utc) if since > 0 else None
         sources = []
         scoped = next((endpoint for endpoint, a in self.adapters.items()
                        if selector and selector.startswith(a.installation.harness + ":" + a.installation.profile + ":")), None)
@@ -221,6 +237,8 @@ class Engine:
                 sources.append((endpoint, adapter, list(adapter.discover())))
             except (OSError, SyncError) as exc:
                 self.errors.append("{}: {}".format(endpoint, exc))
+            except Exception as exc:  # a plugin may raise anything; the other harnesses still sync
+                self.errors.append("{}: {}: {}".format(endpoint, type(exc).__name__, exc))
         imports = [Session.from_dict(document) for document in self.store.sessions(imported_only=True)]
 
         def source_key(adapter, ref):
@@ -245,6 +263,9 @@ class Engine:
                                           adapter.home / "history.jsonl") if adapter.installation.harness == "agy" else ())]
             except OSError as exc:
                 self.errors.append("{}: {}".format(endpoint, exc))
+                continue
+            except Exception as exc:  # a plugin's options need not serialize
+                self.errors.append("{}: {}: {}".format(endpoint, type(exc).__name__, exc))
                 continue
             for ref in refs:
                 try:
@@ -285,12 +306,12 @@ class Engine:
                         # Codex compressed the rollout this tool had parsed (it keeps the mtime): same content.
                         cached = self.store.compressed_twin(key, absolute, stamp)
                     try:
-                        session = Session.from_dict(cached) if cached else adapter.read(ref)
+                        session = Session.from_dict(cached) if cached else self.read_ref(adapter, ref)
                     except SyncError:
                         if not cached:
                             raise
                         cached = None
-                        session = adapter.read(ref)
+                        session = self.read_ref(adapter, ref)
                     has_workspace = bool(session.workspace)
                     explicit_unknown = ref.native_id in adapter.options.get("workspace_map", {}) and not adapter.options["workspace_map"][ref.native_id]
                     if not explicit_unknown:
@@ -318,6 +339,10 @@ class Engine:
                         continue
                     if project_key and normalize(session.workspace) != project_key:
                         continue
+                    if st is None and oldest is not None and session.updated and instant(session.updated) < oldest:
+                        # A remote session has no file to stat; its newest event dates it. One
+                        # without any timestamp cannot be dated and stays.
+                        continue
                     self.stamps[session.key] = stamp
                     result.append(session)
                     # These sessions can be reconstructed from the parse cache without
@@ -329,13 +354,6 @@ class Engine:
                     self.errors.append("{}: {}".format(ref.path, exc))
         keys = {s.key for s in result}
         # Imports have no source file to stat; their newest event dates them.
-        # timedelta, not fromtimestamp: a window reaching before 1970 must not raise (Windows),
-        # and one reaching before year 1 (or infinite) has no lower bound.
-        try:
-            oldest = EPOCH + timedelta(seconds=since) if days is not None else None
-        except (OverflowError, ValueError):
-            # Past year 9999 nothing is new enough (as for native files); before year 1, everything is.
-            oldest = datetime.max.replace(tzinfo=timezone.utc) if since > 0 else None
         for session in imports:
             try:
                 if oldest is not None and instant(session.updated) < oldest:
@@ -349,6 +367,18 @@ class Engine:
             except SyncError as exc:
                 self.errors.append("{}: {}".format(session.key, exc))
         return sorted(result, key=lambda s: (instant(s.updated), s.key), reverse=True)
+
+    @staticmethod
+    def read_ref(adapter, ref):
+        """adapter.read, with any failure of a plugin reported as this session's error."""
+        try:
+            return adapter.read(ref)
+        except (SyncError, OSError):
+            raise
+        except Exception as exc:
+            if type(adapter) is BUILTINS.get(adapter.installation.harness):
+                raise
+            raise SyncError("{}: {}".format(type(exc).__name__, exc))
 
     def compressed_original(self, ref):
         """The ref to read for a Codex rollout that exists both plain and compressed.
@@ -942,7 +972,17 @@ class Engine:
         max_age = injection_max_age(self.config)
         # Only a recently active conversation is injected, so only that window is scanned.
         days = 30 if max_age is None else max_age / 86400
-        sessions = [s for s in self.scan(project=project, days=days) if not (s.native_id == exclude_session and
+        # The harness waits for this answer: slow or hanging external adapters share one deadline
+        # here, and a scheduled sync hands their sessions off with their configured timeouts.
+        external = [a for a in self.adapters.values() if isinstance(a, CommandAdapter)]
+        for adapter in external:
+            adapter.deadline = time.monotonic() + INJECTION_ADAPTER_SECONDS
+        try:
+            scanned = self.scan(project=project, days=days)
+        finally:
+            for adapter in external:
+                adapter.deadline = None
+        sessions = [s for s in scanned if not (s.native_id == exclude_session and
                     s.endpoint == destination) and (s.endpoint == destination or self.allowed(s, destination))]
         if sessions and sessions[0].endpoint == destination:
             return None

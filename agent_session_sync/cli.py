@@ -529,8 +529,14 @@ def execute(args):
     directory = (Path(args.state_dir).expanduser() if args.state_dir else state_dir()).absolute()
     if args.command == "update":
         return update(args)
-    installations = discover(config, args.refresh, args.dry_run, directory)
-    adapters = get_adapters(installations, config)
+    installations = discover(config, args.refresh, args.dry_run, directory,
+                             probe=args.refresh or args.command in ("doctor", "discover"))
+    args.plugin_errors = []
+    adapters = get_adapters(installations, config, args.plugin_errors)
+    if args.plugin_errors and args.command in ("doctor", "discover", "install", "uninstall", "hook"):
+        # The other commands report these with their engine's errors (see run_locked).
+        for error in args.plugin_errors:
+            print("agent-session-sync: " + error, file=sys.stderr)
     if args.command in ("doctor", "discover"):
         report = [dict(asdict(i), endpoint=i.endpoint, mode="native + context" if adapters[i.endpoint].native_import else "context",
                        format=adapters[i.endpoint].format_name) for i in installations]
@@ -785,6 +791,7 @@ def run_locked(args, adapters, config, directory, wait=0):
         if config_removed(args):
             raise SyncError("the configuration was removed while waiting for the sync lock (uninstalled?); nothing done")
         engine = Engine(adapters, directory, args.dry_run, config)
+        engine.errors += args.plugin_errors
         args.engine_ready = True
         try:
             if args.command == "list":

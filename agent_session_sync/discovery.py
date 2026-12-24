@@ -231,7 +231,9 @@ class Installation:
         return self.harness if self.profile == "default" else self.harness + "@" + self.profile
 
 
-def discover(config=None, refresh=False, dry_run=False, directory=None):
+def discover(config=None, refresh=False, dry_run=False, directory=None, probe=True):
+    """The configured and default harnesses. probe=False runs no `--version` and writes no cache:
+    only `doctor` and `discover` show versions, and every hook would wait for the probes."""
     config = validate_config({} if config is None else config)
     path = Path(directory or state_dir()) / "discovery.json"
     specs = []
@@ -283,7 +285,7 @@ def discover(config=None, refresh=False, dry_run=False, directory=None):
         previous = old.get(item.endpoint, {})
         if fresh:
             item.version = previous.get("version", "unknown")
-        elif item.executable and not dry_run:
+        elif item.executable and probe and not dry_run:
             try:
                 # A version banner in another encoding must not stop discovery.
                 process = subprocess.run([item.executable, "--version"], stdin=subprocess.DEVNULL,
@@ -293,7 +295,7 @@ def discover(config=None, refresh=False, dry_run=False, directory=None):
             except (OSError, subprocess.TimeoutExpired, IndexError):
                 pass
         installations.append(item)
-    if not dry_run and not fresh:
+    if probe and not dry_run and not fresh:
         atomic_write(path, json_bytes({"schema_version": 1, "fingerprint": fingerprint, "checked_at": time.time(),
                                      "installations": [dict(asdict(i), endpoint=i.endpoint) for i in installations]}), replace=True)
     return installations

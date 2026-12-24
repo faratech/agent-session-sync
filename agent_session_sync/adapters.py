@@ -1,8 +1,8 @@
 """Harness-specific readers behind a shared, versioned adapter contract."""
-import importlib.metadata
 import json
 import re
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -658,6 +658,8 @@ class FileAdapter(Adapter):
     format_name = "portable session JSON"
 
     def discover(self):
+        if not self.installation.home:
+            return  # only a destination: without a home it has no sessions of its own
         for path in sorted(self.home.glob("*")):
             if path.suffix.lower() == ".json" and path.is_file():
                 yield SessionRef(path.stem, str(path))
@@ -682,14 +684,22 @@ class FileAdapter(Adapter):
 
 class CommandAdapter(FileAdapter):
     format_name = "executable adapter protocol v1"
+    # time.monotonic() after which requests fail at once (Engine.incoming sets it); None: no deadline.
+    deadline = None
 
     def request(self, operation, **kwargs):
         command = self.options.get("command")
         if not isinstance(command, list) or not command or any(not isinstance(a, str) for a in command):
             raise SyncError("executable adapters require a command argument list")
+        timeout = self.options.get("timeout", 30)
+        if self.deadline is not None:
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                raise SyncError("adapter {} skipped: no time left before the start hook must answer".format(self.endpoint))
+            timeout = left if timeout is None else min(timeout, left)
         try:
             result = subprocess.run(command, input=json.dumps(dict(protocol_version=1, operation=operation, **kwargs)).encode("utf-8"),
-                                    capture_output=True, timeout=self.options.get("timeout", 30), check=True)
+                                    capture_output=True, timeout=timeout, check=True)
             value = loads(result.stdout)
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             raise SyncError("adapter {} failed: {}".format(self.endpoint, exc))
@@ -718,7 +728,9 @@ class CommandAdapter(FileAdapter):
 BUILTINS = {"codex": Codex, "claude": Claude, "muse": Muse, "agy": Antigravity, "copilot": Copilot}
 
 
-def get_adapters(installations, config=None):
+def get_adapters(installations, config=None, errors=None):
+    """Adapters by endpoint. A plugin that cannot be loaded raises, or with an errors list is left
+    out and described there, so the other harnesses still sync."""
     config = config or {}
     result = {}
     for installation in installations:
@@ -729,15 +741,27 @@ def get_adapters(installations, config=None):
     for name, options in config.get("adapters", {}).items():
         if not re.fullmatch(r"[a-z][a-z0-9_-]*", name) or name in result:
             raise SyncError("invalid or duplicate adapter name: " + name)
-        installation = Installation(name, "default", str(Path(options.get("home", ".")).expanduser()),
+        installation = Installation(name, "default", str(Path(options["home"]).expanduser()) if options.get("home") else "",
                                     options.get("launch", [""])[0] if options.get("launch") else "", history_exists=True)
         result[name] = (CommandAdapter if "command" in options else FileAdapter)(installation, options)
+    enabled = config.get("plugins", [])
+    if not enabled:
+        return result
+    import importlib.metadata  # scans every installed package: only when a plugin is enabled
     entries = importlib.metadata.entry_points()
     entries = entries.select(group="agent_session_sync.adapters") if hasattr(entries, "select") else entries.get("agent_session_sync.adapters", [])
-    enabled = config.get("plugins", [])
+    missing = set(enabled)
     for entry in entries:
         if entry.name in enabled:
+            missing.discard(entry.name)
             if entry.name in result:
                 raise SyncError("duplicate adapter: " + entry.name)
-            result[entry.name] = entry.load()(config)
+            try:
+                result[entry.name] = entry.load()(config)
+            except Exception as exc:
+                if errors is None:
+                    raise
+                errors.append("plugin {} not loaded: {}: {}".format(entry.name, type(exc).__name__, exc))
+    if errors is not None:
+        errors += ["plugin {} is enabled but not installed".format(name) for name in sorted(missing)]
     return result
