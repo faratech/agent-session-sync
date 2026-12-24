@@ -493,15 +493,11 @@ open({marker!r}, "w").write(status)
 
     def test_schtasks_uses_task_xml_for_long_commands(self):
         # Issue #62
-        short = ["C:\\Python\\pythonw.exe", "C:\\sync.py", "sync", "--quiet"]
-        arguments, xml = automation.schtasks_create("agent-session-sync", short, 15)
-        self.assertIsNone(xml)
-        self.assertEqual(arguments[arguments.index("/TR") + 1], automation.shell_command(short, windows=True))
         base = "C:\\Users\\a.long.user.name\\AppData\\Local\\Programs\\Python\\Python312"
         state = "C:\\Users\\a.long.user.name\\AppData\\Local\\agent-session-sync\\state & <odd> \"name\""
         long = [base + "\\pythonw.exe", base + "\\Lib\\site-packages\\agent-session-sync.py",
                 "--state-dir", state, "--config", state + "\\automation-config.json", "sync", "--quiet"]
-        self.assertGreater(len(automation.shell_command(long, windows=True)), automation.SCHTASKS_TR_LIMIT)
+        self.assertGreater(len(automation.shell_command(long, windows=True)), 261)  # the limit of /TR
         arguments, xml = automation.schtasks_create("agent-session-sync", long, 15)
         self.assertIn("/XML", arguments)
         self.assertNotIn("/TR", arguments)

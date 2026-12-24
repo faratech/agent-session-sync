@@ -55,7 +55,8 @@ it with `git pull`); `--managed` moves it to the managed install. v1's own
 Installation adds a two-minute scheduler (cron on Linux/macOS, Task Scheduler on
 Windows) and hooks for detected Claude, Muse, Antigravity, and Copilot
 installations. Start a new harness session to load its hooks. Codex history is
-picked up by the scheduler and by the other harnesses' hooks.
+picked up by the scheduler and by the other harnesses' hooks. The Windows task
+also runs on battery, as cron does.
 
 Hooks answer their harness at once. Only a start hook that injects context (see
 below) does work while the harness waits. It reuses a handoff that is already

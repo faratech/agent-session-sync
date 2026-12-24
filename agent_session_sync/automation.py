@@ -57,14 +57,10 @@ def windows_quote(arg):
     return '"' + arg + '"'
 
 
-SCHTASKS_TR_LIMIT = 261
-
-
 def schtasks_create(name, command, minutes):
-    """schtasks arguments, plus a task definition when /TR would exceed its limit."""
-    line = shell_command(command, windows=True)
-    if len(line) <= SCHTASKS_TR_LIMIT:
-        return ["schtasks", "/Create", "/TN", name, "/SC", "MINUTE", "/MO", str(minutes), "/F", "/TR", line], None
+    """schtasks arguments, to be followed by the path of a file holding the task definition, and
+    that definition. The /TR option would need no file, but it takes at most 261 characters and
+    cannot turn off the default of not running on battery."""
     # Imported here because it loads urllib.request, which every hook would pay for.
     from xml.sax.saxutils import escape
     start = datetime.now().replace(microsecond=0).isoformat()
@@ -74,7 +70,9 @@ def schtasks_create(name, command, minutes):
         '  <Triggers><TimeTrigger><Repetition><Interval>PT{}M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>'
         '<StartBoundary>{}</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>\n'
         '  <Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\n'
-        '  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><Enabled>true</Enabled></Settings>\n'
+        '  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>'
+        '<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>'
+        '<Enabled>true</Enabled></Settings>\n'
         '  <Actions Context="Author"><Exec><Command>{}</Command><Arguments>{}</Arguments></Exec></Actions>\n'
         '</Task>\n').format(minutes, start, escape(command[0]), escape(shell_command(command[1:], windows=True)))
     return ["schtasks", "/Create", "/TN", name, "/F", "/XML"], xml
@@ -399,17 +397,14 @@ def _setup(adapters, directory, config, config_path=None, uninstall=False, dry_r
                     if not dry_run:
                         command = [legacy._pythonw()] + command[1:]
                         arguments, xml = schtasks_create(spec["name"], command, legacy._minutes(spec["schedule"]))
-                        if xml is None:
-                            subprocess.run(arguments, check=True, capture_output=True, text=True)
-                        else:
-                            # Long commands are registered from a definition; Task Scheduler reads UTF-16.
-                            fd, definition = tempfile.mkstemp(prefix=".task-", suffix=".xml", dir=str(directory))
-                            try:
-                                with os.fdopen(fd, "wb") as stream:
-                                    stream.write(xml.encode("utf-16"))
-                                subprocess.run(arguments + [definition], check=True, capture_output=True, text=True)
-                            finally:
-                                os.unlink(definition)
+                        # Task Scheduler reads the definition as UTF-16.
+                        fd, definition = tempfile.mkstemp(prefix=".task-", suffix=".xml", dir=str(directory))
+                        try:
+                            with os.fdopen(fd, "wb") as stream:
+                                stream.write(xml.encode("utf-16"))
+                            subprocess.run(arguments + [definition], check=True, capture_output=True, text=True)
+                        finally:
+                            os.unlink(definition)
         elif cron_lines is not None and not dry_run:
             if cron_lines:
                 legacy._crontab_write(cron_lines)
