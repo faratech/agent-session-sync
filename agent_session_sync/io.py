@@ -37,14 +37,22 @@ def scrub(value):
     return value
 
 
-def loads(data):
-    """json.loads that only pays for surrogate scrubbing when an escape could produce one."""
+def loads(data, strict=False):
+    """json.loads that only pays for surrogate scrubbing when an escape could produce one.
+
+    strict: data is text strictly decoded from UTF-8, so it holds no surrogate itself. Searching a
+    transcript for one takes more than half as long as parsing it.
+    """
     if isinstance(data, (bytes, bytearray)):
-        # As json.loads does: detect UTF-8/16/32, keeping raw surrogates for scrubbing.
-        data = bytes(data).decode(json.detect_encoding(data), "surrogatepass")
+        encoding = json.detect_encoding(data)
+        try:
+            data, strict = bytes(data).decode(encoding), True
+        except UnicodeDecodeError:
+            # As json.loads does: detect UTF-8/16/32, keeping raw surrogates for scrubbing.
+            data = bytes(data).decode(encoding, "surrogatepass")
     try:
         value = json.loads(data)
-        return scrub(value) if SURROGATE_ESCAPE.search(data) or LONE_SURROGATE.search(data) else value
+        return scrub(value) if SURROGATE_ESCAPE.search(data) or not strict and LONE_SURROGATE.search(data) else value
     except RecursionError:
         # Pathologically nested input is malformed data, not an interpreter failure.
         raise json.JSONDecodeError("JSON nesting is too deep", data, 0)
@@ -268,12 +276,31 @@ def exclusive_copy(path, pieces):
         raise
 
 
-def read_records(path):
+def nobody_uses(line, unused):
+    """Whether a JSONL line (bytes) starts as a record that parse() never reads and holds none that it does.
+    See Adapter.unused; no when in doubt."""
+    start = unused[0].match(line)
+    return start is not None and unused[1].search(line, start.end()) is None
+
+
+def whole(line):
+    """Whether a JSONL line (bytes) that nobody_uses is just one complete record, told without decoding it.
+
+    Complete records joined on the line show as }{" or by the NULs between them; valid JSON holds neither.
+    A record that was cut off misses closing braces, alone or before another one. The counts agree then
+    only if its text holds as many extra ones by chance, and all that is lost is the note about the cut.
+    """
+    return line.endswith((b"}", b"}\r")) and line.count(b"{") == line.count(b"}") and b'}{"' not in line and b"\0" not in line
+
+
+def read_records(path, unused=None):
     """Read a consistent snapshot; only an invalid, unterminated tail is deferred.
 
     JSONL transcripts are append-only, so the bytes up to the size seen at open stay
     valid while a harness keeps writing: they are read from the open handle and kept
     when the same file has not shrunk. A single-document .json must be unchanged.
+
+    The records that unused names (see Adapter.unused) are left out, and most of them not even decoded.
     """
     path = Path(path)
     suffix = path.suffix.lower()
@@ -307,7 +334,7 @@ def read_records(path):
         except UnicodeDecodeError as exc:
             raise SyncError("invalid UTF-8 in {}: {}".format(path, exc))
         try:
-            value = loads(text)
+            value = loads(text, True)
         except ValueError as exc:
             raise SyncError("invalid JSON in {}: {}".format(path, exc))
         if isinstance(value, dict) and "export_schema_version" in value and value["export_schema_version"] != 1:
@@ -332,6 +359,13 @@ def read_records(path):
         index += 1
         chunk, bad, cut = (raw[start:] if last else raw[start:end]), None, None
         start = end + 1
+        # The first record is kept in any case: parse() tells a transcript without a record it needs from an empty one.
+        skip = unused and records and nobody_uses(chunk, unused)
+        if skip and whole(chunk):
+            if truncated is not None:
+                issues.append("record cut short at line {} dropped; later records were kept".format(truncated[0]))
+                truncated = None
+            continue
         try:
             line = chunk.decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -344,7 +378,7 @@ def read_records(path):
         # The last record can still be being written, up to the middle of a multibyte character.
         unfinished = last and (bad is not None or not line.endswith("\r"))
         try:
-            found = [loads(line)]
+            found = [loads(line, bad is None)]
             if bad is not None:
                 raise bad  # invalid bytes inside a record that is otherwise complete
         except (ValueError, SyncError) as exc:
@@ -374,7 +408,8 @@ def read_records(path):
         if truncated is not None and found:
             issues.append("record cut short at line {} dropped; later records were kept".format(truncated[0]))
             truncated = None
-        records.extend(found)
+        if not skip:
+            records.extend(found)
         if cut is not None and unfinished:
             issues.append("incomplete trailing record deferred")
         elif cut is not None:

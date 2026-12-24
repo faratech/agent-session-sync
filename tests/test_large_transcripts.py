@@ -1,17 +1,33 @@
 """Joined and torn records on one line, records no parser uses, and transcripts over the memory limit."""
 import isolation  # noqa: F401  (first: keeps tests off the real state and config)
+import hashlib
 import json
 import time
 import unittest
+from unittest import mock
 
+from agent_session_sync import io as io_module
 from agent_session_sync.adapters import SessionRef
-from agent_session_sync.io import SyncError, read_records
+from agent_session_sync.io import SyncError, loads, read_records
 from test_sync import IDS, Workspace
 
 
-def line(kind, number, **fields):
+def compact(record):
     """A record as a harness writes it, without spaces."""
-    return json.dumps(dict({"type": kind, "n": number}, **fields), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def line(kind, number, **fields):
+    return compact(dict({"type": kind, "n": number}, **fields))
+
+
+def claude_line(uuid, parent, role, text, cwd):
+    return compact({"parentUuid": parent, "isSidechain": False, "type": role, "message": {"role": role, "content": text}, "uuid": uuid,
+                    "timestamp": "2026-10-15T10:00:00Z", "cwd": str(cwd), "sessionId": IDS["claude"]})
+
+
+def outcome(session):
+    return (session.revision, session.source_sha, session.issues, session.provenance, session.title, [event.text for event in session.events])
 
 
 class SeveralRecordsOnOneLine(Workspace):
@@ -88,8 +104,63 @@ class SeveralRecordsOnOneLine(Workspace):
         self.assertEqual(session.issues, ["3 records joined on line 1 were split"])
 
     def claude_line(self, uuid, parent, role, text):
-        return json.dumps({"parentUuid": parent, "isSidechain": False, "type": role, "message": {"role": role, "content": text}, "uuid": uuid,
-                           "timestamp": "2026-10-15T10:00:00Z", "cwd": str(self.project), "sessionId": IDS["claude"]}, separators=(",", ":")).encode("utf-8")
+        return claude_line(uuid, parent, role, text, self.project)
+
+
+class ClaudeRecordsNobodyUses(Workspace):
+    """#163: request logs and the like are left out without decoding them, and change nothing else."""
+
+    # Braces and field names inside their texts must not matter.
+    LOGS = [compact({"type": kind, "sessionId": IDS["claude"], "content": 'if (x) { "uuid": 1, "cwd": 2 }',
+                     "message": {"content": [{"type": "text", "text": "logged"}]}})
+            for kind in ("api-request", "api-request-blob", "api-request-shape", "call-started", "data-flow-records",
+                         "file-history-snapshot", "queue-operation")]
+
+    def turn(self, uuid, parent, role, text):
+        return claude_line(uuid, parent, role, text, self.project)
+
+    def session(self, *lines, unused=True):
+        path = self.paths["claude"]
+        path.write_bytes(b"\n".join(lines) + b"\n")
+        adapter = self.adapters["claude"]
+        with mock.patch.object(adapter, "unused", adapter.unused if unused else None):
+            return adapter.read(SessionRef(IDS["claude"], str(path)))
+
+    def test_they_are_not_decoded_and_the_session_is_the_same(self):
+        lines = [self.turn("p1", None, "user", "First."), *self.LOGS, self.turn("p2", "p1", "assistant", "Second."), *self.LOGS]
+        expected = outcome(self.session(*lines, unused=False))
+        self.assertEqual(expected[-1], ["First.", "Second."])
+        with mock.patch.object(io_module, "loads", wraps=loads) as decode:
+            self.assertEqual(outcome(self.session(*lines)), expected)
+        self.assertEqual(decode.call_count, 2)
+        self.assertEqual(expected[1], hashlib.sha256(self.paths["claude"].read_bytes()).hexdigest())
+
+    def test_a_link_of_the_parent_chain_is_kept_whatever_its_type(self):
+        link = compact({"type": "file-history-snapshot", "uuid": "p2", "parentUuid": "p1", "sessionId": IDS["claude"]})
+        attachment = compact({"parentUuid": "p2", "type": "attachment", "attachment": {"type": "x"}, "uuid": "p3"})
+        progress = compact({"type": "progress", "parentUuid": "p3", "uuid": "p4"})
+        session = self.session(self.turn("p1", None, "user", "First."), link, attachment, progress,
+                               self.turn("p5", "p4", "assistant", "Second."))
+        self.assertEqual([event.text for event in session.events], ["First.", "Second."])
+
+    def test_damage_to_them_is_reported_and_recovered_from_as_before(self):
+        first, second, log = self.turn("p1", None, "user", "First."), self.turn("p2", "p1", "assistant", "Second."), self.LOGS[1]
+        for damaged in ([first + log, second], [first, log + second], [first, log + log, second], [first, log + b"\0\0" + log, second],
+                        [first, log[:90], second], [first, log[:90] + second], [first, log[:90] + log, second], [first, log + b"\0", second],
+                        [first, log[:90], log, second], [first[:80], log, first, second], [first, log + second + log]):
+            with self.subTest(damaged=damaged):
+                session = self.session(*damaged)
+                self.assertEqual(outcome(session), outcome(self.session(*damaged, unused=False)))
+                self.assertEqual([event.text for event in session.events], ["First.", "Second."])
+                self.assertEqual(len(session.issues), 1)
+
+    def test_only_text_that_can_hold_a_surrogate_is_searched_for_one(self):
+        for data in ('{"a": "\ud800"}', b'{"a": "\xed\xa0\x80"}', '{"a": "\\ud800"}', b'{"a": "\\ud800"}'):
+            self.assertEqual(loads(data), {"a": "\ufffd"})
+        with mock.patch.object(io_module, "LONE_SURROGATE") as search:
+            self.session(self.turn("p1", None, "user", "漢字"))
+            self.assertEqual(loads('{"a": "漢字"}'.encode("utf-8")), {"a": "漢字"})
+        search.search.assert_not_called()
 
 
 if __name__ == "__main__":

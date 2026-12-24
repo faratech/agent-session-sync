@@ -82,6 +82,9 @@ class Adapter:
     """Plugins implement discover/read/launch. Native rendering is optional."""
     native_import = False
     format_name = "unknown"
+    # The JSONL records parse() never uses, which are left out while reading: (how their lines start,
+    # what every record it does use holds), two patterns over bytes. None: nothing is left out.
+    unused = None
 
     def __init__(self, installation, options=None):
         self.installation = installation
@@ -105,7 +108,7 @@ class Adapter:
     def load(self, ref):
         """(records, issues, digest of the file) of one session, for an adapter that has to add
         records kept outside its transcript."""
-        return read_records(ref.path)
+        return read_records(ref.path, self.unused)
 
     def read(self, ref):
         records, issues, source_sha = self.load(ref)
@@ -511,6 +514,10 @@ SESSION_START = re.compile(rb'"session\.(?:start|resume)"')
 class Claude(Adapter):
     native_import = True
     format_name = "project JSONL (user / assistant)"
+    # Request logs and other bookkeeping. Types whose records have a uuid (attachments, progress) are not
+    # among them: the parent chain leads through those.
+    unused = (re.compile(rb'\{"type":"(?:api-request(?:-blob|-shape)?|call-started|data-flow-records|file-history-snapshot|queue-operation)",'),
+              re.compile(rb'"(?:uuid|parentUuid|cwd|gitBranch|customTitle|aiTitle|agent_session_sync)"\s*:'))
 
     def keeps_workspace(self, path, size):
         # The active chain's first record names the workspace; only a new root (an edited
