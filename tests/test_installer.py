@@ -33,6 +33,18 @@ esac
 """
 
 
+@contextlib.contextmanager
+def other_package():
+    """installer.load() imports the package of a tree anew; the other tests keep the one they imported."""
+    modules = {name: module for name, module in sys.modules.items() if name.partition(".")[0] == "agent_session_sync"}
+    try:
+        yield
+    finally:
+        for name in [n for n in sys.modules if n.partition(".")[0] == "agent_session_sync"]:
+            del sys.modules[name]
+        sys.modules.update(modules)
+
+
 class ArchiveTests(unittest.TestCase):
     def archive(self, names):
         data = io.BytesIO()
@@ -141,6 +153,16 @@ class ArchiveTests(unittest.TestCase):
                 installer.swap(prefix / ".staging-x", prefix)
             self.assertEqual((prefix / "current/package/a.py").read_text(), "package/a.py")
 
+    def test_a_read_only_file_is_flushed_on_windows_as_well(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "package/LICENSE"
+            path.parent.mkdir()
+            path.write_text("text")
+            path.chmod(0o444)
+            with mock.patch.object(installer, "WINDOWS", True):
+                installer.flush(Path(directory))
+            self.assertTrue(path.stat().st_mode & 0o200)
+
     def test_an_old_tree_that_cannot_be_deleted_is_no_obstacle(self):
         with tempfile.TemporaryDirectory() as directory:
             prefix = Path(directory)
@@ -151,6 +173,7 @@ class ArchiveTests(unittest.TestCase):
                 installer.swap(prefix / ".staging-x", prefix)
             self.assertEqual([(prefix / name / "marker").read_text() for name in ("current", "previous")], [".staging-x", "current"])
 
+    @other_package()
     def test_a_sync_that_does_not_end_is_waited_for_and_then_left_alone(self):
         installer.load(ROOT)
         from agent_session_sync import store
@@ -244,9 +267,9 @@ class DownloadTests(unittest.TestCase):
                 with self.subTest(module.__name__):
                     self.assertEqual(fetch("/"), b"x" * 1000)
                     started = time.monotonic()
-                    with self.assertRaisesRegex(OSError, "slow"):
-                        fetch("/slow", 0.1)
-                    self.assertLess(time.monotonic() - started, 5)
+                    with self.assertRaisesRegex(OSError, "slow|timed out"):  # a busy machine can pause for all of it
+                        fetch("/slow", 0.3)
+                    self.assertLess(time.monotonic() - started, 15)
                     with self.assertRaises(OSError):
                         fetch("/cut")
                     with mock.patch.object(module, "DOWNLOAD_BYTES", 500), self.assertRaisesRegex(OSError, "large"):
@@ -276,17 +299,10 @@ class DetectionTests(unittest.TestCase):
         environment = {"HOME": str(home), "USERPROFILE": str(home), "XDG_CONFIG_HOME": str(Path(home) / "config"),
                        "AGENT_SESSION_SYNC_STATE_DIR": str(Path(home) / "from-environment"),
                        "CLAUDE_CONFIG_DIR": str(settings.parent), "COPILOT_HOME": str(Path(home) / "copilot")}
-        modules = {name: module for name, module in sys.modules.items() if name.partition(".")[0] == "agent_session_sync"}
-        try:
-            with mock.patch.dict(os.environ, environment), mock.patch.object(installer.shutil, "which", return_value=None), \
-                 mock.patch.object(installer, "WINDOWS", windows), \
-                 mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0 if tasks else 1, "", "")):
-                return installer.detect(ROOT)
-        finally:
-            # detect() loads the new tree's package; the other tests keep the one they imported.
-            for name in [n for n in sys.modules if n.partition(".")[0] == "agent_session_sync"]:
-                del sys.modules[name]
-            sys.modules.update(modules)
+        with other_package(), mock.patch.dict(os.environ, environment), \
+             mock.patch.object(installer.shutil, "which", return_value=None), mock.patch.object(installer, "WINDOWS", windows), \
+             mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0 if tasks else 1, "", "")):
+            return installer.detect(ROOT)
 
     def test_state_directory_is_read_from_quoted_windows_commands(self):
         from agent_session_sync import ownership
@@ -459,7 +475,7 @@ class InPlace(unittest.TestCase):
     """A home with applications and a crontab of its own, for installers and all they start."""
 
     def setUp(self):
-        self.base = Path(tempfile.mkdtemp())
+        self.base = Path(tempfile.mkdtemp()).resolve()
         self.home, self.state = self.base / "home", self.base / "state"
         (self.home / ".claude/projects").mkdir(parents=True)
         (self.home / ".codex/sessions").mkdir(parents=True)

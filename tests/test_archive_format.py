@@ -374,7 +374,9 @@ class OtherVersionTests(FormatWorkspace):
         self.assertEqual(self.continued(engine, item).events[:len(session.events)], session.events)
 
     def test_exports_stay_version_1_and_archives_can_be_imported(self):
-        session = self.result([{"type": "input_text", "text": OUTPUT}, {"type": "input_image", "image_url": data_url(png("export"))}])
+        self.result([{"type": "input_text", "text": OUTPUT}, {"type": "input_image", "image_url": data_url(png("export"))}])
+        session, = self.engine().scan(harness="codex", days=None)  # its paths are resolved, as in the export
+        session.source_path = os.path.realpath(session.source_path)
         item = self.engine().handoff(session, "claude")
         exported = self.run_cli("export", IDS["codex"], "--format", "json")
         self.assertEqual(exported.encode("utf-8"), json_bytes(session.to_dict()), "older releases import this")
@@ -534,7 +536,7 @@ class StreamedWriteTests(FormatWorkspace):
     def test_without_hard_links_the_copy_is_complete(self):
         content = Streamed(lambda: iter([b"x" * (1 << 20), b"tail"]))
         source, copy = self.base / "source.md", self.base / "copy.md"
-        with mock.patch.object(sync_io.os, "link", side_effect=OSError("no hard links here")), mock.patch.object(sync_io.os, "name", "posix"):
+        with mock.patch.object(sync_io.os, "link", side_effect=OSError("no hard links here")):
             atomic_write(source, content)
             atomic_share(source, copy, content)
         self.assertEqual((sync_io.file_sha(source), sync_io.file_sha(copy)), (content.sha, content.sha))
