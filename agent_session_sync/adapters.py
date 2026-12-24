@@ -1,5 +1,6 @@
 """Harness-specific readers behind a shared, versioned adapter contract."""
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -10,7 +11,7 @@ from pathlib import Path
 
 from .discovery import Installation
 from .io import (MAX_TRANSCRIPT_BYTES, SyncError, appended_matches, read_records, read_zstd, read_zstd_head, digest,
-                 loads, workspace_path, zstd_available, zstd_content_size)
+                 json_bytes, loads, workspace_path, zstd_available, zstd_content_size)
 from .model import Event, Session, MARKER, identity, timestamp
 
 WORKSPACE_UNKNOWN = "workspace unknown; supply workspace_map or capture a hook notification"
@@ -42,7 +43,6 @@ def text(value):
     return ""
 
 
-def slash_command(value):
 SKILL_RECORD = re.compile(r"<command-message>.*?</command-message>\s*<command-name>.*?</command-name>\s*"
                           r"(?:<command-args>.*</command-args>\s*)?", re.S)
 # What "!" shell mode records, and nothing else: a prompt can quote it.
@@ -50,14 +50,15 @@ SHELL_INPUT = re.compile(r"<bash-input>((?:(?!</bash-input>).)*)</bash-input>", 
 SHELL_OUTPUT = re.compile(r"(?=<bash-)(?:<bash-stdout>.*?</bash-stdout>)?\s*(?:<bash-stderr>.*?</bash-stderr>)?\s*", re.S)
 
 
+def slash_command(value):
     """'/name args' for a recorded slash command whose arguments are the user's own words.
 
     Claude records a skill or custom command message-first. It starts a turn, so without
     arguments its name is the request; a built-in (name first, like /clear) gives "" then.
     """
-    args = re.search(r"<command-args>(.*?)</command-args>", value, re.S)
     if value.startswith("<command-message>") and not SKILL_RECORD.fullmatch(value):
         return ""  # a prompt that quotes such a record
+    args = re.search(r"<command-args>(.*?)</command-args>", value, re.S)
     name = re.search(r"<command-name>(.*?)</command-name>", value, re.S)
     words = args.group(1).strip() if args else ""
     if name and (words or value.startswith("<command-message>")):
@@ -164,10 +165,10 @@ class Adapter:
 # rollout-<time>-<thread id>.jsonl, where the thread id is also the rollout id. A thread reverted to an
 # earlier prompt continues in rollout-<time>-<thread id>_<rollout id>.jsonl. The time is missing from
 # a renamed copy, which is still matched by its last id.
-ROLLOUT_NAME = re.compile(r"(?:^rollout-(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d)-)?([a-f0-9-]{36})(?:_([a-f0-9-]{36}))?\.jsonl(?:\.zst)?$")
+ROLLOUT_NAME = re.compile(r"(?:^rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-)?([a-f0-9-]{36})(?:_([a-f0-9-]{36}))?\.jsonl(?:\.zst)?$")
 # Session issue: a rollout this one continues is missing or could not be read. It can come back
-# (restored, unarchived, a zstd decoder installed) while the transcript itself stays unchanged, so a
-# parse with this issue must not be reused from the cache.
+# (restored, unarchived, a zstd decoder installed) while the transcript itself stays unchanged, so
+# Engine.scan stamps a parse with this issue with the state of that rollout's files too.
 INHERITED_UNAVAILABLE = "inherited history unavailable; earlier turns are missing"
 # Session issue: the history is known to be over the read limit. This does not change; it can be cached.
 INHERITED_TOO_LARGE = "inherited history exceeds the {:g} MiB read limit; earlier turns are missing".format(MAX_TRANSCRIPT_BYTES / (1 << 20))
@@ -193,7 +194,6 @@ def without_media_labels(content):
     return kept
 
 
-class Codex(Adapter):
 def typed_among(content, prompt):
     """Whether prompt is what a message's text blocks say once some of them (notes) are left out."""
     for value in map(text, content if isinstance(content, list) else ()):
@@ -204,6 +204,7 @@ def typed_among(content, prompt):
     return False
 
 
+class Codex(Adapter):
     native_import = True
     format_name = "rollout JSONL (session_meta / response_item)"
 
@@ -223,25 +224,46 @@ def typed_among(content, prompt):
             return super().read(SessionRef(ref.native_id, ref.path + ".zst"))
 
     def rollouts(self, folder):
-        """(thread id, rollout id, time in the file name, path) of a folder's rollouts, plain files first."""
+        """(thread id, rollout id, path) of a folder's rollouts, plain files first."""
         for pattern in ("**/rollout-*.jsonl", "**/rollout-*.jsonl.zst"):
             for path in sorted((self.home / folder).glob(pattern)):
                 match = ROLLOUT_NAME.search(path.name)
                 if match:
-                    yield match.group(2), match.group(3) or match.group(2), match.group(1) or "", str(path)
+                    yield match.group(1), match.group(2) or match.group(1), str(path)
+
+    def copies(self):
+        """Rollout id: the places it may be read from, as paths of its plain file."""
+        found = {}
+        for folder in ("sessions", "archived_sessions"):
+            for _, rollout, path in self.rollouts(folder):
+                found.setdefault(rollout, []).append(path[:-4] if path.endswith(".zst") else path)
+        return found
+
+    @staticmethod
+    def copies_state(paths):
+        """What decides whether a rollout can be read: its files and whether there is a zstd decoder."""
+        found = [zstd_available()]
+        for path in sorted({p for plain in paths for p in (plain, plain + ".zst")}):
+            try:
+                stat = os.stat(path)
+                found.append([path, stat.st_size, stat.st_mtime_ns])
+            except OSError:
+                continue
+        return digest(json_bytes(found))
 
     def discover(self):
         rollouts, plain, newest = list(self.rollouts("sessions")), set(), {}
-        for thread, rollout, time, path in rollouts:
+        for thread, rollout, path in rollouts:
             if not path.endswith(".zst"):
                 plain.add(rollout)
-            newest[thread] = max(newest.get(thread, ("", "")), (time, rollout))
+            # A revert keeps the thread's old rollout, which the new one continues (see load); only the
+            # newest is the thread. Each revert's rollout id starts with its time. The time in the file
+            # name does not order them: Codex writes local time there, our imports have UTC.
+            newest[thread] = max(newest.get(thread, (False, "")), (rollout != thread, rollout))
         # Codex compresses cold rollouts and removes the plain file. Without a zstd decoder they are
         # skipped, as before compressed rollouts were read, instead of failing every sync.
         readable = zstd_available()
-        for thread, rollout, _, path in rollouts:
-            # A revert keeps the thread's old rollout, which the new one continues (see load). Only
-            # the newest is the thread, in the order Codex itself looks one up by file name.
+        for thread, rollout, path in rollouts:
             if rollout == newest[thread][1] and (not path.endswith(".zst") or readable and rollout not in plain):
                 yield SessionRef(thread, path)
 
@@ -260,25 +282,42 @@ def typed_among(content, prompt):
         name = ROLLOUT_NAME.search(Path(ref.path).name)
         # Codex records the decoded size in a compressed rollout.
         size = ref.path.endswith(".zst") and zstd_content_size(ref.path) or Path(ref.path).stat().st_size
-        inherited, provenance, missing = self.inherited(
-            meta["history_base"], (name.group(3) or name.group(2)) if name else meta.get("id"), MAX_TRANSCRIPT_BYTES - size)
-        if provenance and not head.get("agent_session_sync"):
-            # A fork or revert of an import is still that import, continued.
+        inherited, provenance, missing, found = self.inherited(
+            meta["history_base"], (name.group(2) or name.group(1)) if name else meta.get("id"), MAX_TRANSCRIPT_BYTES - size)
+        if provenance and not head.get("agent_session_sync") and (
+                not provenance.get("legacy_import") or any((r.get("payload") or {}).get("role") == "user" for r in rest)):
+            # A fork or revert of an import is still that import, continued. One of a v1 import says so
+            # only with turns of its own: its source and its parent hold the rest.
             head = dict(head, agent_session_sync=provenance)
-        return [head] + inherited + rest, issues + missing, source_sha
+        if missing:
+            head = dict(head, missing_rollout=missing)
+        return [head] + inherited + rest, issues + found, source_sha
+
+    def inherited_size(self, path):
+        """Decoded bytes of the rollouts the one at path continues, from their first records alone."""
+        total, seen, copies, meta = 0, set(), None, self.first_meta(path)
+        while meta and isinstance(meta.get("history_base"), dict) and len(seen) <= MAX_ANCESTORS:
+            rollout, end = meta["history_base"].get("thread_id"), meta["history_base"].get("end_byte_offset")
+            if not isinstance(rollout, str) or rollout in seen or type(end) is not int or end <= 0:
+                break
+            seen.add(rollout)
+            total += end
+            copies = self.copies() if copies is None else copies
+            metas = (self.first_meta(p) for plain in copies.get(rollout, []) for p in (plain, plain + ".zst"))
+            meta = next((m for m in metas if m), None)
+        return total
 
     def inherited(self, base, own, budget):
-        """(records, import provenance, issues) of the rollouts that rollout `own` continues, oldest first.
+        """(records, import provenance, unreadable rollout or "", issues) of the rollouts that rollout
+        `own` continues, oldest first.
 
         base names an earlier rollout by rollout id and the offset just after the last record taken
         from it, in decoded bytes. That rollout can itself continue another one. Those that can
         be read are kept: they directly precede this rollout's own turns.
         """
-        segments, provenance, issues, paths, seen = [], None, [], {}, {own}
+        segments, provenance, missing, issues, seen, rollout = [], None, "", [], {own}, ""
         try:
-            for folder in ("sessions", "archived_sessions"):
-                for _, rollout, _, path in self.rollouts(folder):
-                    paths.setdefault(rollout, []).append(path[:-4] if path.endswith(".zst") else path)
+            paths = self.copies()
             while base is not None:
                 rollout, end = base["thread_id"], base["end_byte_offset"]
                 if rollout in seen or len(seen) > MAX_ANCESTORS or type(end) is not int or end <= 0:
@@ -288,19 +327,23 @@ def typed_among(content, prompt):
                     break
                 seen.add(rollout)
                 budget -= end
-                records = self.read_prefix(paths.get(rollout, []), end, issues)
+                records, path = self.read_prefix(paths.get(rollout, []), end, issues)
                 head = next(r for r in records if r.get("type") == "session_meta")
                 segments.append([r for r in records if r.get("type") != "session_meta"])
                 provenance = head.get("agent_session_sync") or provenance
                 base = head["payload"].get("history_base")
+                if base is None and not provenance and self.is_v1_import(head["payload"]):
+                    provenance = {"legacy_import": True, "target": path}  # the registry knows it by this path
         except (SyncError, OSError, KeyError, TypeError, AttributeError, StopIteration):
             issues.append(INHERITED_UNAVAILABLE)
-        return [r for segment in reversed(segments) for r in segment], provenance, list(dict.fromkeys(issues))
+            missing = str(rollout) or "unknown"
+        return [r for segment in reversed(segments) for r in segment], provenance, missing, list(dict.fromkeys(issues))
 
     @staticmethod
     def read_prefix(paths, size, issues):
-        """The records in the first size decoded bytes of a rollout, from the first copy that has them."""
-        for path in (p for plain in paths for p in (plain, plain + ".zst")):
+        """The records in the first size decoded bytes of a rollout, from the first copy that has them,
+        and the path of its plain file."""
+        for plain, path in ((plain, p) for plain in paths for p in (plain, plain + ".zst")):
             try:
                 with open(path, "rb") as stream:
                     if not path.endswith(".zst"):
@@ -323,26 +366,37 @@ def typed_among(content, prompt):
                     records.append(record)
                 elif line.strip():
                     issues.append("damaged record in inherited history dropped")  # Codex skips it too
-            return records
+            return records, plain
         raise SyncError("no readable copy")
 
     @staticmethod
     def is_subagent(meta):
         return meta.get("thread_source") == "subagent" or isinstance(meta.get("source"), dict) and "subagent" in meta["source"]
 
+    @staticmethod
+    def is_v1_import(meta):
+        return (meta.get("base_instructions") or {}).get("text", "").startswith("External import of Claude Code session")
+
+    @staticmethod
+    def first_record(path):
+        """A rollout's first record, reading little beyond it; None when it cannot be read."""
+        try:
+            with open(path, "rb") as handle:
+                line = (read_zstd_head(path, handle, 4 << 20, line=True) or b"") if path.endswith(".zst") else handle.readline(4 << 20)
+            return loads(line) if line.endswith(b"\n") else None
+        except (OSError, ValueError, SyncError):
+            return None
+
+    def first_meta(self, path):
+        record = self.first_record(path)
+        meta = record.get("payload") if isinstance(record, dict) and record.get("type") == "session_meta" else None
+        return meta if isinstance(meta, dict) else None
+
     def subagent(self, ref):
         """A subagent rollout parses to its session_meta alone, so only that first record is
         read: a large one still being written is otherwise read in full on every sync, and
         a compressed one is decoded in full. None: not a subagent, or the full read decides."""
-        try:
-            with open(ref.path, "rb") as handle:
-                if ref.path.endswith(".zst"):
-                    line = read_zstd_head(ref.path, handle, 4 << 20, line=True) or b""
-                else:
-                    line = handle.readline(4 << 20)
-            record = loads(line) if line.endswith(b"\n") else None
-        except (OSError, ValueError, SyncError):
-            return None
+        record = self.first_record(ref.path)
         meta = record.get("payload") if isinstance(record, dict) and record.get("type") == "session_meta" else None
         if not isinstance(meta, dict) or not self.is_subagent(meta):
             return None
@@ -366,8 +420,9 @@ def typed_among(content, prompt):
             if session.title == session.native_id:
                 session.title = meta["id"]
             session.native_id = meta["id"]
-        if (meta.get("base_instructions") or {}).get("text", "").startswith("External import of Claude Code session"):
+        if self.is_v1_import(meta):
             session.provenance = {"legacy_import": True}
+        session.missing_rollout = next((r["missing_rollout"] for r in records if r.get("missing_rollout")), "")  # transient, see load
         if self.is_subagent(meta):
             return session
         prompts = []  # (typed text, whether an image or audio clip was attached)
@@ -542,6 +597,7 @@ class Claude(Adapter):
             # Coalesce adjacent text without moving it across tools or attachments.
             pending = []
             def flush_text():
+                nonlocal shell_mode
                 value, user = text(pending), record["type"] == "user"
                 if user and value.startswith(("<command-name>", "<command-message>")):
                     value = slash_command(value) or value
@@ -549,6 +605,7 @@ class Claude(Adapter):
                 # pass for the latest request.
                 shell = SHELL_INPUT.fullmatch(value) if user else None
                 if shell:
+                    shell_mode = True
                     self.add(session, record, "tool_call", name="Bash", data={"arguments": {"command": shell.group(1)}})
                     value = ""
                 elif user and SHELL_OUTPUT.fullmatch(value):
@@ -611,7 +668,6 @@ def with_side_records(chain, every):
         calls = {b.get("id") for r in members if r.get("type") == "assistant" for b in blocks(r) if b.get("type") == "tool_use"}
         calls -= {b.get("tool_use_id") for r in members if r.get("type") == "user" for b in blocks(r) if b.get("type") == "tool_result"}
         for r in every:
-                nonlocal shell_mode
             if r.get("uuid") in included or r.get("parentUuid") not in included or r.get("isSidechain") or not r.get("uuid"):
                 continue
             found = blocks(r)
@@ -619,7 +675,6 @@ def with_side_records(chain, every):
                 # Split from one API message: same message id, or chained directly to an assistant record
                 # (a retry would branch from a user or tool-result record instead).
                 sibling = (r.get("message") or {}).get("id") in messages or (by_uuid.get(r["parentUuid"]) or {}).get("type") == "assistant"
-                    shell_mode = True
                 keep = sibling and found and all(b.get("type") == "tool_use" for b in found)
             elif r.get("type") == "user":
                 keep = found and all(b.get("type") == "tool_result" and b.get("tool_use_id") in calls for b in found)

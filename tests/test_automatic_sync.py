@@ -13,10 +13,12 @@ from unittest import mock
 from test_codex_rollouts import FORK, THREAD, CodexThreads, position
 from test_live_findings import recent
 from test_review_round import CliWorkspace
+from test_review_round2 import compress
 from test_sync import IDS, Workspace
-from agent_session_sync import engine as engine_module
+from agent_session_sync import adapters as adapters_module, engine as engine_module
 from agent_session_sync.adapters import INHERITED_UNAVAILABLE, get_adapters
 from agent_session_sync.engine import Engine
+from agent_session_sync.io import SyncError
 from agent_session_sync.model import Session
 
 RUN = "60000000-0000-7000-8000-000000000006"
@@ -255,8 +257,17 @@ class MissingAncestors(CodexThreads):
             self.assertEqual(synced(), ["Add tests.", "Added."])
             session = next(s for s in engine.scan(days=None) if s.key == key)
             self.assertIn(INHERITED_UNAVAILABLE, session.issues)
-        away.rename(parent)
-        self.assertEqual(synced(), ["Build the parser.", "Built.", "Add tests.", "Added."])
+        with mock.patch.object(self.codex, "read", side_effect=AssertionError("read again")):
+            synced()  # nothing changed, neither here nor where the history would be
+        packed = compress(away)
+        packed.rename(str(parent) + ".zst")
+        with mock.patch.object(adapters_module, "zstd_available", return_value=False), \
+                mock.patch.object(adapters_module, "read_zstd_head", side_effect=SyncError("no decoder")):
+            self.assertEqual(synced(), ["Add tests.", "Added."])
+            with mock.patch.object(self.codex, "read", side_effect=AssertionError("read again")):
+                synced()
+        self.assertEqual(synced(), ["Build the parser.", "Built.", "Add tests.", "Added."])  # a decoder was installed
+        self.assertEqual(engine.store.missing_rollouts(), {})
         with mock.patch.object(self.codex, "read", side_effect=AssertionError("read again")):
             synced()  # complete now, so cached like any other
 

@@ -540,6 +540,17 @@ class Store:
         matches = self._legacy_target_aliases.get(normalized_workspace(path), [])
         return matches[0] if len(matches) == 1 else None
 
+    def missing_rollouts(self):
+        """Source key: the rollout its history continues that could not be read (see Engine.scan)."""
+        return {key[len("missing:"):]: rollout for key, rollout in self.db.execute(
+            "SELECT key, value FROM metadata WHERE key >= 'missing:' AND key < 'missing;'")}
+
+    def note_missing_rollout(self, key, rollout):
+        with self.db:
+            self.db.execute("DELETE FROM metadata WHERE key=?", ("missing:" + key,))
+            if rollout:
+                self.db.execute("INSERT INTO metadata VALUES (?, ?)", ("missing:" + key, rollout))
+
     def notify_workspace(self, harness, session_id, workspace):
         self.db.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)",
                         ("workspace:{}:{}".format(harness, session_id), workspace))

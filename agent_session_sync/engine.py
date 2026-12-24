@@ -9,8 +9,9 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
-from .adapters import (Antigravity, BUILTINS, CommandAdapter, HOST_STARTED, INHERITED_UNAVAILABLE, PARSER_VERSION, SessionRef,
+from .adapters import (Antigravity, BUILTINS, Codex, CommandAdapter, HOST_STARTED, PARSER_VERSION, SessionRef,
                        WORKSPACE_UNKNOWN, choose_title)
 from .blobs import Blob, archive_bytes, blob_dir, internalize, read_archive, write_blob
 from .io import SyncError, atomic_write, digest, json_bytes, loads, native_places, normalized_workspace, resolved_workspace, SharedArtifact, atomic_share, zstd_available
@@ -49,6 +50,14 @@ def large(stat):
 
 def hot(stat, now=None):
     return large(stat) and (time.time() if now is None else now) - stat.st_mtime < HOT_SECONDS
+
+
+def whole(adapter, path, stat):
+    """stat, with the size of the whole conversation for a transcript still being written: a small
+    Codex rollout can continue a large one, and each snapshot of it holds all of that history."""
+    if not stat or large(stat) or not isinstance(adapter, Codex) or time.time() - stat.st_mtime >= QUIET_SECONDS:
+        return stat
+    return SimpleNamespace(st_size=stat.st_size + adapter.inherited_size(path), st_mtime=stat.st_mtime)
 
 
 def compressed_from(previous, path, stamp):
@@ -313,6 +322,8 @@ class Engine:
                 extra = digest(json_bytes([PARSER_VERSION, {"workspace_map": adapter.options.get("workspace_map") or {}}
                                            if builtin else adapter.options]))
                 workspaces = adapter.workspaces() if isinstance(adapter, Antigravity) else None
+                missing = self.store.missing_rollouts() if isinstance(adapter, Codex) else {}
+                copies = adapter.copies() if missing else {}
             except OSError as exc:
                 self.errors.append("{}: {}".format(endpoint, exc))
                 continue
@@ -329,13 +340,16 @@ class Engine:
                     stamp = [st.st_mtime_ns, st.st_size, extra,
                              [] if workspaces is None else [workspaces.get(ref.native_id, "")]] if st else None
                     key = source_key(adapter, ref)
-                    considered = self.throttled(key, st, defer[0]) if defer and key not in defer[1] else None
+                    if st and key in missing:
+                        stamp[3] = [adapter.copies_state(copies.get(missing[key], []))]
+                    extent = whole(adapter, ref.path, st)
+                    considered = self.throttled(key, extent, defer[0]) if defer and key not in defer[1] else None
                     if considered:
                         # Its conversation time (not the file's), so it competes for context slots like the rest.
                         self.deferred_sources.append((endpoint, considered[1], considered[2]))
                         continue
                     absolute = str(path.absolute())
-                    summarize = use_summaries and not force and st and not hot(st) and ref.native_id not in duplicates and builtin
+                    summarize = use_summaries and not force and st and not hot(extent) and ref.native_id not in duplicates and builtin
                     if summarize:
                         row = self.store.sync_summary(key, absolute, stamp, endpoint, ref.native_id)
                         if row and (not has_legacy_targets or self.store.legacy_import_target(absolute) is None):
@@ -373,11 +387,18 @@ class Engine:
                         session.workspace = session.workspace or self.store.workspace(endpoint, ref.native_id)
                     if session.workspace:
                         session.issues = [issue for issue in session.issues if issue != WORKSPACE_UNKNOWN]
-                    incomplete = INHERITED_UNAVAILABLE in session.issues
-                    if not cached and (hot(st) and session.events or incomplete):
-                        # Stale within seconds, or as soon as the missing ancestor of the thread is
-                        # back (this file will not change then): keep only the workspace hint, not
-                        # the full document.
+                    # Inherited history that cannot be read can come back while this file stays as it is.
+                    # From the next pass on the stamp holds the state of that history's files, taken
+                    # before the read; only then is the parse kept.
+                    gone = "" if cached or not st else getattr(session, "missing_rollout", "")
+                    unsettled = bool(gone) and gone != missing.get(key)
+                    if unsettled:
+                        self.store.note_missing_rollout(key, gone)
+                    elif not cached and not gone and key in missing:
+                        self.store.note_missing_rollout(key, "")
+                        stamp[3] = []
+                    if not cached and (hot(extent) and session.events or unsettled):
+                        # Stale within seconds: keep only the workspace hint, not the full document.
                         self.store.remember_workspace(session, stamp)
                         self.store.db.commit()
                     elif not cached:
@@ -395,10 +416,10 @@ class Engine:
                         self.store.db.commit()
                     if session is None or not session.events or use_summaries and HOST_STARTED in session.issues:
                         # A context's lineage also depends on the ledger and on its context file.
-                        if (summarize and not has_legacy_targets and not incomplete and not raw_session.provenance.get("context")
+                        if (summarize and not has_legacy_targets and not unsettled and not raw_session.provenance.get("context")
                                 and raw_session.key == key and raw_session.source_path == absolute):
                             self.skips.append((key, absolute, [LINEAGE_VERSION, stamp]))
-                        if defer and large(st):
+                        if defer and large(extent):
                             self.considered(key)  # while it grows, reading it again costs as much as before
                         continue
                     if project_key and normalize(session.workspace) != project_key:
@@ -411,7 +432,7 @@ class Engine:
                     result.append(session)
                     # These sessions can be reconstructed from the parse cache without
                     # consulting a workspace guess, a binding, or a parent archive.
-                    if (summarize and has_workspace and not incomplete and session is raw_session and session.key == key
+                    if (summarize and has_workspace and not unsettled and session is raw_session and session.key == key
                             and session.source_path == absolute and session.provenance.keys() <= {"user_title"}):
                         _summary_sources[id(session)] = (absolute, json.dumps(stamp))
                 except (SyncError, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
@@ -516,7 +537,7 @@ class Engine:
             session.provenance = dict(provenance, lineage_normalized=True)
         if not provenance.get("transfer_id") or provenance.get("legacy_import"):
             # Legacy generated targets have no v2 provenance. Registry ownership is authoritative.
-            row = self.store.legacy_import_target(session.source_path)
+            row = self.store.legacy_import_target(provenance.get("target") or session.source_path)
             if row:
                 if session.source_sha == row["written_sha"]:
                     return None
@@ -1031,7 +1052,7 @@ class Engine:
                     stat = Path(session.source_path).stat()
                 except OSError:
                     stat = None
-                large_stat = stat if large(stat) else None
+                large_stat = stat if large(whole(self.adapters.get(source_endpoint), session.source_path, stat)) else None
             try:
                 revision = session.revision if summarized else self.revision_of(session)
                 workspace_key = normalized_workspace(session.workspace)

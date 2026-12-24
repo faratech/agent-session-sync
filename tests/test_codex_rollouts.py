@@ -1,16 +1,19 @@
 """Codex threads kept in several rollout files (forks and reverts)."""
 import isolation  # noqa: F401  (first: keeps tests off the real state and config)
 import json
+import os
 import shutil
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from test_sync import IDS, Workspace
 from test_review_round2 import compress
-from agent_session_sync import adapters as adapters_module
+from agent_session_sync import adapters as adapters_module, engine as engine_module
 from agent_session_sync.adapters import INHERITED_TOO_LARGE, INHERITED_UNAVAILABLE, SessionRef
+from agent_session_sync.engine import file_sha
 from agent_session_sync.io import find_program
 
 THREAD, REVERTED, FORK, SECOND = ("20000000-0000-7000-8000-00000000000" + digit for digit in "1234")
@@ -197,6 +200,31 @@ class RevertedThreads(CodexThreads):
         self.assertGreater(SECOND, REVERTED)
         self.assertEqual(list(self.codex.discover()), [SessionRef(THREAD, str(later))])
 
+    def test_a_revert_named_with_an_earlier_local_time_is_the_newest(self):
+        # Imports are named in UTC, Codex names a revert in local time.
+        first = self.rollout(THREAD, ("Build the parser.", "Built."), ("Now drop the table.", "Dropped."))
+        second = self.rollout(THREAD, ("Now keep the table.", "Kept."), rollout=REVERTED, base=position(first, "Now drop"), hour=6)
+        self.assertEqual(list(self.codex.discover()), [SessionRef(THREAD, str(second))])
+
+    def test_a_small_rollout_that_continues_a_large_one_is_not_snapshotted_on_every_sync(self):
+        first = self.rollout(THREAD, ("Build the parser." + " Carefully." * 1000, "Built."), ("Now drop the table.", "Dropped."))
+        second = self.rollout(THREAD, ("Now keep the table.", "Kept."), rollout=REVERTED, base=position(first, "Now drop"), hour=12)
+        fork = self.rollout(FORK, ("Elsewhere.", "Yes."), base=position(second), hour=13)  # small, and so is its parent
+        engine = self.engine()
+        with mock.patch.object(engine_module, "HOT_BYTES", 10000):
+            self.assertLess(fork.stat().st_size + second.stat().st_size, 5000)
+            self.assertEqual({r["source_key"] for r in engine.sync(source="codex", days=None)}, {"codex:default:" + t for t in (THREAD, FORK)})
+            for path in (second, fork):
+                with path.open("a", encoding="utf-8") as stream:
+                    stream.writelines(json.dumps(r) + "\n" for r in turn("Go on.", "Gone.", 900))
+            self.assertEqual(engine.sync(source="codex", days=None), [])
+            self.assertEqual(len(engine.deferred_sources), 2)
+            self.assertTrue(engine.sync(source="codex", days=None, fresh={"codex:default:" + FORK}))  # its own hook asked
+            quiet = time.time() - engine_module.QUIET_SECONDS
+            os.utime(str(second), (quiet, quiet))
+            self.assertTrue(engine.sync(source="codex", days=None))
+        self.assertEqual(engine.errors, [])
+
     def test_copies_of_one_rollout_are_still_reported(self):
         _, second = self.reverted()
         copy = second.with_name("rollout-copy-" + second.name[-79:])  # <thread>_<rollout>.jsonl, no time
@@ -261,6 +289,27 @@ class ForkedImports(CodexThreads):
         self.assertTrue(session.parent.startswith(self.item["source_key"] + "@"))
 
 
+class ForkedV1Imports(CodexThreads):
+    def test_a_fork_or_a_revert_of_a_v1_import_is_handed_off(self):
+        v1 = {"base_instructions": {"text": "External import of Claude Code session " + IDS["claude"]}}
+        written = self.rollout(THREAD, ("Build the parser.", "Built."), **v1)
+        engine = self.engine()
+        engine.store.db.execute("INSERT INTO legacy_targets VALUES (?, ?, ?, ?)",
+                                (str(self.paths["claude"]), "codex", str(written), file_sha(written)))
+        engine.store.db.commit()
+        with written.open("a", encoding="utf-8") as stream:
+            stream.writelines(json.dumps(r) + "\n" for r in turn("Kept.", "Yes.", 700) + turn("Withdrawn.", "No.", 720))
+        base = position(written, "Withdrawn.")
+        for thread, kwargs in ((FORK, {}), (THREAD, {"rollout": REVERTED})):
+            with self.subTest(thread):
+                path = self.rollout(thread, ("Edited.", "Done."), base=base, hour=12, **dict(v1, **kwargs))
+                session = next(s for s in engine.scan(harness="codex", days=None) if s.source_path == str(path))
+                self.assertEqual([e.text for e in session.events if e.kind == "user"], ["Build the parser.", "Kept.", "Edited."])
+                self.assertEqual(session.parent, "legacy:" + str(self.paths["claude"]))
+        idle = self.rollout(SECOND, base=base, hour=13, **v1)  # no turn of its own: the thread it was forked from has it all
+        self.assertNotIn(str(idle), [s.source_path for s in engine.scan(harness="codex", days=None)])
+
+
 def image(number, path="/tmp/shot.png"):
     """The three content blocks Codex writes for a local image."""
     return [{"type": "input_text", "text": '<image name=[Image #{}] path="{}">'.format(number, path)},
@@ -303,6 +352,13 @@ class AttachedMedia(CodexThreads):
         older = {"type": "user_message", "message": "What is this?", "images": [], "local_images": ["/tmp/shot.png"]}
         self.assertEqual(self.events(image(1) + typed, None, older), [prompt, first])
 
+    def test_a_prompt_of_several_texts_is_kept(self):
+        first, second = {"type": "input_text", "text": "What is this?"}, {"type": "input_text", "text": "And why?"}
+        older = {"type": "user_message", "message": "What is this?And why?", "images": [], "local_images": ["/tmp/shot.png"]}
+        expected = [("user", "What is this?\nAnd why?"), ("attachment", "data:image/png;base64,AAA1")]
+        self.assertEqual(self.events([first] + image(1) + [second], None, older), expected)
+        self.assertEqual(self.events([first, second], None, dict(older, local_images=[])), expected[:1])
+
     def test_label_text_the_user_typed_is_kept(self):
         for value in ("</image>", "<image>", "<image name=x>", "Close it with\n</image>"):
             with self.subTest(value):
@@ -320,6 +376,16 @@ class AttachedMedia(CodexThreads):
         self.assertEqual(self.events([note, typed], [local, said]), [("user", "What is this?")])
         self.assertEqual(self.events([typed, note], [said, local]), [("user", "What is this?")])
         self.assertEqual(self.events([note, typed], None, older), [("user", "What is this?")])
+        # The same for an image pasted into a client, and for one between two texts.
+        omitted = {"type": "input_text", "text": "image content omitted because it could not be processed"}
+        pasted = {"type": "image", "image_url": "data:image/svg+xml;base64,AAAA"}
+        self.assertEqual(self.events([omitted, typed], [pasted, said]), [("user", "What is this?")])
+        older = {"type": "user_message", "message": "What is this?", "images": [pasted["image_url"]]}
+        self.assertEqual(self.events([omitted, typed], None, older), [("user", "What is this?")])
+        label, end = image(1)[0], image(1)[2]
+        self.assertEqual(self.events([typed, label, omitted, end, {"type": "input_text", "text": "And why?"}],
+                                     [said, local, {"type": "text", "text": "And why?"}]), [("user", "What is this?\nAnd why?")])
+        self.assertEqual(self.events([typed, omitted], [{"type": "text", "text": "What is this?\nAnd why?"}, local]), [])
         # Without an attachment, text around the prompt means another message (injected instructions).
         self.assertEqual(self.events([note, typed], [said]), [])
 
@@ -352,13 +418,6 @@ class RolledBackTurns(CodexThreads):
 
     def test_a_prompt_that_is_only_an_image_counts_as_a_turn(self):
         shown = turn("", "A login form.")
-    def test_a_prompt_of_several_texts_is_kept(self):
-        first, second = {"type": "input_text", "text": "What is this?"}, {"type": "input_text", "text": "And why?"}
-        older = {"type": "user_message", "message": "What is this?And why?", "images": [], "local_images": ["/tmp/shot.png"]}
-        expected = [("user", "What is this?\nAnd why?"), ("attachment", "data:image/png;base64,AAA1")]
-        self.assertEqual(self.events([first] + image(1) + [second], None, older), expected)
-        self.assertEqual(self.events([first, second], None, dict(older, local_images=[])), expected[:1])
-
         shown[0]["payload"]["content"] = image(1)
         shown[1]["payload"]["item"]["content"] = [{"type": "local_image", "path": "/tmp/shot.png"}]
         self.assertEqual(self.events(*turn("One.", "1."), *shown, self.rolled_back(1)), ["One.", "1."])
@@ -373,13 +432,3 @@ class RolledBackTurns(CodexThreads):
 
 if __name__ == "__main__":
     unittest.main()
-        # The same for an image pasted into a client, and for one between two texts.
-        omitted = {"type": "input_text", "text": "image content omitted because it could not be processed"}
-        pasted = {"type": "image", "image_url": "data:image/svg+xml;base64,AAAA"}
-        self.assertEqual(self.events([omitted, typed], [pasted, said]), [("user", "What is this?")])
-        older = {"type": "user_message", "message": "What is this?", "images": [pasted["image_url"]]}
-        self.assertEqual(self.events([omitted, typed], None, older), [("user", "What is this?")])
-        label, end = image(1)[0], image(1)[2]
-        self.assertEqual(self.events([typed, label, omitted, end, {"type": "input_text", "text": "And why?"}],
-                                     [said, local, {"type": "text", "text": "And why?"}]), [("user", "What is this?\nAnd why?")])
-        self.assertEqual(self.events([typed, omitted], [{"type": "text", "text": "What is this?\nAnd why?"}, local]), [])
