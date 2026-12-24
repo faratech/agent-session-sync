@@ -93,7 +93,10 @@ def resolved_workspace(value):
     try:
         resolved = str(Path(path).expanduser().resolve())
     except (OSError, RuntimeError, ValueError) as exc:
-        raise SyncError("cannot resolve workspace: {}".format(exc))
+        if getattr(exc, "winerror", None) != 123:
+            raise SyncError("cannot resolve workspace: {}".format(exc))
+        # Not a legal Windows name, such as an external adapter's remote://1. Only Python 3.8 refuses it.
+        resolved = os.path.realpath(path)
     try:
         resolved.encode("utf-8")
     except UnicodeEncodeError:

@@ -55,7 +55,7 @@ class RemoteSessionAge(ExternalWorkspace):
         """#172"""
         options = self.remote({"old": ago(days=90), "new": ago(days=1), "undated": ""})
         engine = self.engine_with(get_adapters([], {"adapters": {"remote": options}}))
-        self.assertEqual({s.native_id for s in engine.scan(days=30)}, {"new", "undated"})
+        self.assertEqual(({s.native_id for s in engine.scan(days=30)}, engine.errors), ({"new", "undated"}, []))
         self.assertEqual({s.native_id for s in engine.scan(days=None)}, {"old", "new", "undated"})
         self.assertEqual(engine.select("old").native_id, "old")
         self.assertEqual(engine.errors, [])
