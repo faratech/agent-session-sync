@@ -134,6 +134,9 @@ class ClaudeRecords(RecordCase):
                     ("user", skill(args)), ("assistant", "Fixed."))
                 self.assertEqual(self.events(session), [("user", typed), ("assistant", "Fixed.")])
                 self.assertEqual(session.title, typed)
+        # A prompt that quotes the record is kept whole.
+        for quoted in (skill("\nWhy is this shown?"), skill("\n<command-args>now</command-args>\nWhy is this shown?")):
+            self.assertEqual(self.events(self.claude(("user", quoted))), [("user", quoted)])
         # Markup without a name is kept as it is rather than dropped.
         unnamed = "<command-message>fix-it</command-message>"
         self.assertEqual(self.events(self.claude(("user", unnamed))), [("user", unnamed)])
@@ -155,6 +158,8 @@ class ClaudeRecords(RecordCase):
             "typed before": (("user", "Fix it."), reply, host, reply),
             "typed mid-turn": (host, self.queued("Fix it too."), reply),
             "image only": (host, reply, ("user", [image])),
+            "shell mode": (host, reply, ("user", "<bash-input>git status</bash-input>"),
+                           ("user", "<bash-stdout>clean</bash-stdout><bash-stderr></bash-stderr>"), reply),
             # Other hidden records say nothing about who started the session.
             "plain meta": (("user", "Caveat.", {"isMeta": True}), reply),
             "other origin": (("user", "Hello.", {"isMeta": True, "origin": {"kind": "peer"}, "turnOrigin": "peer"}), reply),
@@ -174,6 +179,11 @@ class ClaudeRecords(RecordCase):
         # A command that printed nothing still has its result.
         silent = self.claude(shell[0], ("user", "<bash-stdout></bash-stdout><bash-stderr></bash-stderr>"))
         self.assertEqual([(e.kind, e.data) for e in silent.events][1:], [("tool_result", {"output": ""})])
+        # A prompt that quotes such output or commands is the user's.
+        for quoted in ("<bash-stderr>boom</bash-stderr>\nWhy does this fail?",
+                       "<bash-stdout>1 failed</bash-stdout><bash-stderr></bash-stderr>\n\nExplain this.",
+                       "<bash-input>make</bash-input> works, why not <bash-input>make test</bash-input>"):
+            self.assertEqual(self.events(self.claude(("user", quoted))), [("user", quoted)])
         # The last typed request keeps its place in a bounded context.
         session = self.claude(("user", "Fix the slow test."), *self.tool_steps(20), *shell)
         self.assertEqual([e.text for e in session.events if e.kind == "user"], ["Fix the slow test."])

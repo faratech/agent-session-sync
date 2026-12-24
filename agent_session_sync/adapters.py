@@ -43,12 +43,21 @@ def text(value):
 
 
 def slash_command(value):
+SKILL_RECORD = re.compile(r"<command-message>.*?</command-message>\s*<command-name>.*?</command-name>\s*"
+                          r"(?:<command-args>.*</command-args>\s*)?", re.S)
+# What "!" shell mode records, and nothing else: a prompt can quote it.
+SHELL_INPUT = re.compile(r"<bash-input>((?:(?!</bash-input>).)*)</bash-input>", re.S)
+SHELL_OUTPUT = re.compile(r"(?=<bash-)(?:<bash-stdout>.*?</bash-stdout>)?\s*(?:<bash-stderr>.*?</bash-stderr>)?\s*", re.S)
+
+
     """'/name args' for a recorded slash command whose arguments are the user's own words.
 
     Claude records a skill or custom command message-first. It starts a turn, so without
     arguments its name is the request; a built-in (name first, like /clear) gives "" then.
     """
     args = re.search(r"<command-args>(.*?)</command-args>", value, re.S)
+    if value.startswith("<command-message>") and not SKILL_RECORD.fullmatch(value):
+        return ""  # a prompt that quotes such a record
     name = re.search(r"<command-name>(.*?)</command-name>", value, re.S)
     words = args.group(1).strip() if args else ""
     if name and (words or value.startswith("<command-message>")):
@@ -474,7 +483,7 @@ class Claude(Adapter):
                         kept.append(r)
                 records = kept
             records = with_side_records(records, every)
-        host_started = False
+        host_started = shell_mode = False
         for record in records:
             session.workspace = session.workspace or record.get("cwd", "")
             session.branch = session.branch or record.get("gitBranch", "")
@@ -524,11 +533,11 @@ class Claude(Adapter):
                     value = slash_command(value) or value
                 # A "!" shell command and its output are a tool step: as user turns they would
                 # pass for the latest request.
-                shell = re.fullmatch(r"<bash-input>(.*)</bash-input>", value, re.S) if user else None
+                shell = SHELL_INPUT.fullmatch(value) if user else None
                 if shell:
                     self.add(session, record, "tool_call", name="Bash", data={"arguments": {"command": shell.group(1)}})
                     value = ""
-                elif user and value.startswith(("<bash-stdout>", "<bash-stderr>")):
+                elif user and SHELL_OUTPUT.fullmatch(value):
                     output = "\n".join(part for part in re.split(r"</?bash-(?:stdout|stderr)>", value) if part)
                     self.add(session, record, "tool_result", output, name="Bash", data={"output": output})
                     value = ""
@@ -553,8 +562,8 @@ class Claude(Adapter):
                 elif kind in ("image", "document"):
                     self.add(session, record, "attachment", kind, data=block)
             flush_text()
-        # An image alone is a prompt too, though it adds no user text.
-        if host_started and not any(e.kind in ("user", "attachment") for e in session.events):
+        # An image alone is a prompt too, though it adds no user text, and so is a "!" command.
+        if host_started and not shell_mode and not any(e.kind in ("user", "attachment") for e in session.events):
             session.issues.append(HOST_STARTED)
         if named:
             session.title = named[-1].strip()[:100]
@@ -588,6 +597,7 @@ def with_side_records(chain, every):
         calls = {b.get("id") for r in members if r.get("type") == "assistant" for b in blocks(r) if b.get("type") == "tool_use"}
         calls -= {b.get("tool_use_id") for r in members if r.get("type") == "user" for b in blocks(r) if b.get("type") == "tool_result"}
         for r in every:
+                nonlocal shell_mode
             if r.get("uuid") in included or r.get("parentUuid") not in included or r.get("isSidechain") or not r.get("uuid"):
                 continue
             found = blocks(r)
@@ -595,6 +605,7 @@ def with_side_records(chain, every):
                 # Split from one API message: same message id, or chained directly to an assistant record
                 # (a retry would branch from a user or tool-result record instead).
                 sibling = (r.get("message") or {}).get("id") in messages or (by_uuid.get(r["parentUuid"]) or {}).get("type") == "assistant"
+                    shell_mode = True
                 keep = sibling and found and all(b.get("type") == "tool_use" for b in found)
             elif r.get("type") == "user":
                 keep = found and all(b.get("type") == "tool_result" and b.get("tool_use_id") in calls for b in found)
