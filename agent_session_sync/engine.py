@@ -469,6 +469,8 @@ class Engine:
                             and session.source_path == absolute and session.provenance.keys() <= {"user_title"}):
                         _summary_sources[id(session)] = (absolute, json.dumps(stamp))
                 except (SyncError, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+                    if builtin and isinstance(exc, FileNotFoundError) and not os.path.lexists(ref.path):
+                        continue  # deleted since it was listed, by its app or by a prune, or renamed
                     self.errors.append("{}: {}".format(ref.path, exc))
         keys = {s.key for s in result}
         # Imports have no source file to stat; their newest event dates them.

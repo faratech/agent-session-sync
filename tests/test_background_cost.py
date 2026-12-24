@@ -286,6 +286,33 @@ class IdleScan(Workspace):
         self.assertEqual(len(dated), 1, dated)
 
 
+class DeletedMeanwhile(Workspace):
+    def test_a_transcript_deleted_after_it_was_listed_is_left_out(self):
+        """#236: prune deletes Codex copies while other syncs run, and each app its old transcripts."""
+        engine, codex, claude = self.engine(), self.adapters["codex"], self.adapters["claude"]
+        listed, read = codex.discover, claude.read
+
+        def discover(*args):
+            refs = list(listed(*args))
+            self.paths["codex"].unlink()
+            return refs
+
+        def reading(ref):
+            self.paths["claude"].unlink()
+            return read(ref)
+        with mock.patch.object(codex, "discover", discover), mock.patch.object(claude, "read", reading):
+            found = {session.harness for session in engine.scan(days=None)}
+        self.assertEqual((found & {"codex", "claude"}, engine.errors), (set(), []))
+        self.assertIn("agy", found)
+
+    def test_a_transcript_that_is_there_but_cannot_be_read_is_an_error(self):
+        engine, codex = self.engine(), self.adapters["codex"]
+        with mock.patch.object(codex, "read", side_effect=FileNotFoundError(2, "No such file or directory", "a part of it")):
+            engine.scan(days=None)
+        self.assertEqual(len(engine.errors), 1)
+        self.assertIn("a part of it", engine.errors[0])
+
+
 class CompressedTwin(Workspace):
     def test_the_document_is_loaded_only_when_path_stamp_and_size_match(self):
         """#184"""
