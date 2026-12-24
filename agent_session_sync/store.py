@@ -197,6 +197,26 @@ def has_takeable(directory):
     return False
 
 
+def located(item, root):
+    """A ledger entry with its archive and context paths in the state directory root (which ends
+    with a separator).
+
+    Rows record absolute paths. A state directory that was moved, or is reached through a
+    symlink, still holds the same files under archives/<conversation>/ and handoffs/<transfer>/.
+    """
+    if not isinstance(item, dict):
+        return item
+    moved = {}
+    for field, folder in (("archive", "archives"), ("context", "handoffs")):
+        value = item.get(field)
+        if not isinstance(value, str) or value.startswith(root):
+            continue
+        parts = Path(value).parts
+        if len(parts) > 3 and parts[-3] == folder:
+            moved[field] = str(Path(root).joinpath(*parts[-3:]))
+    return dict(item, **moved) if moved else item
+
+
 class Store:
     def __init__(self, directory, dry_run=False):
         self.directory = Path(directory)
@@ -486,22 +506,7 @@ class Store:
         return {"index_rows_compressed": rewritten, "index_bytes_before": before, "index_bytes_after": after}
 
     def located(self, item):
-        """A ledger entry with its archive and context paths in this state directory.
-
-        Rows record absolute paths. A state directory that was moved, or is reached through a
-        symlink, still holds the same files under archives/<conversation>/ and handoffs/<transfer>/.
-        """
-        if not isinstance(item, dict):
-            return item
-        moved = {}
-        for field, folder in (("archive", "archives"), ("context", "handoffs")):
-            value = item.get(field)
-            if not isinstance(value, str) or value.startswith(self.root):
-                continue
-            parts = Path(value).parts
-            if len(parts) > 3 and parts[-3] == folder:
-                moved[field] = str(Path(self.root).joinpath(*parts[-3:]))
-        return dict(item, **moved) if moved else item
+        return located(item, self.root)
 
     def transfer(self, transfer_id):
         row = self.db.execute("SELECT document FROM transfers WHERE id=?", (transfer_id,)).fetchone()

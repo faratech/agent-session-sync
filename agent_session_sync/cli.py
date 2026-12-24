@@ -12,7 +12,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
-from . import __version__
+from . import __version__, cleanup, codex_app
 from .adapters import Antigravity, HOST_STARTED, SessionRef, get_adapters
 from .blobs import archive_bytes, blob_dir, compact_archives, internalize, read_archive, write_blob
 from .automation import entry_command, setup, shell_command, settings_path
@@ -99,6 +99,8 @@ def parser():
                               "config, else 3); superseded imports nobody resumed go after an hour (see prune_native_copies)")
     command.add_argument("--compact-store", action="store_true",
                          help="also move inline images out of older archives and compress the index (one-time conversion)")
+    subs.add_parser("clean-imports", parents=[common],
+                    help="remove unused imports of conversations that sync leaves out now (see --dry-run)")
     command = subs.add_parser("update", parents=[common], help="update this install and refresh its automation")
     command.add_argument("--ref", default="main")
     command.add_argument("--memories", action="store_true", help=argparse.SUPPRESS)
@@ -112,7 +114,8 @@ def parser():
 
 def legacy_arguments(argv):
     aliases = {"--install": "install", "--uninstall": "uninstall", "--update": "update"}
-    commands = {"doctor", "discover", "list", "show", "export", "import", "handoff", "open", "sync", "prune", "install", "uninstall", "update", "hook"}
+    commands = {"doctor", "discover", "list", "show", "export", "import", "handoff", "open", "sync", "prune", "clean-imports",
+                "install", "uninstall", "update", "hook"}
     value_options = {"--config", "--state-dir", "--days", "--session", "--project", "--from", "--to", "--budget", "--ref", "--keep-days"}
     index = 0
     while index < len(argv):
@@ -377,17 +380,25 @@ def hook(engine, args, target=None):
     return output
 
 
-def codex_delete(adapters):
+REFERENCES_SECONDS = 15
+
+
+def codex_delete(adapters, servers=None):
     """A prune deleter that removes a superseded Codex import with `codex delete`, which also
     drops it from Codex's own thread index. It needs no credentials or network.
 
     `codex delete` acts on a thread id across the whole Codex home, so it runs only when the
     file prune checked is the only rollout of that id (none resumed elsewhere or archived)
     and Codex's index shows no turn or archive beyond the import's own.
-    """
-    references = {}  # per Codex home, read once per prune
 
-    def delete(destination, native_id, path, check=False, gone=()):
+    servers: a dict to delete through one app server per home instead, for many threads (see
+    codex_app.delete_thread); each `codex delete` starts Codex anew.
+    """
+    # Per Codex home, (when it was read, the state of the folders new rollouts go to, thread ids): a
+    # fork can be made meanwhile.
+    references = {}
+
+    def delete(destination, native_id, path, check=False, gone=(), still=lambda: True):
         adapter = adapters.get(destination)
         if adapter is None or adapter.installation.harness != "codex" or not adapter.installation.executable:
             return False
@@ -405,15 +416,24 @@ def codex_delete(adapters):
         # Exactly one copy: a plain file beside its .zst twin may differ from it (a continuation).
         if len(copies) != 1 or not copies <= {target, Path(str(target) + ".zst")}:
             return False
-        if str(home) not in references:
-            references[str(home)] = codex_references(home)
-        if references[str(home)] is None or codex_thread_used(home, native_id, target, references[str(home)]):
+        folders = newest_folders(home)
+        known = references.get(str(home))
+        if known is None or known[1] != folders or time.monotonic() - known[0] > REFERENCES_SECONDS:
+            known = references[str(home)] = (time.monotonic(), folders, codex_references(home))
+        needed = known[2]
+        if needed is None or codex_thread_used(home, native_id, target, needed):
             return False
         if check:
             return True  # a dry run asks only whether the copy could go
+        if servers is not None:
+            deleted = codex_app.delete_thread(servers, adapter.installation.executable, home, native_id, still)
+            if deleted is not None:
+                return deleted
+        if not still():
+            return False
         try:
             result = subprocess.run([adapter.installation.executable, "delete", "--force", native_id],
-                                    env=dict(os.environ, CODEX_HOME=str(home)), stdin=subprocess.DEVNULL,
+                                    env=codex_app.environment(adapter.installation.executable, home), stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.SubprocessError):
@@ -423,6 +443,18 @@ def codex_delete(adapters):
 
 
 UUID_BYTES = re.compile(rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def newest_folders(home):
+    """Modification times of the folders Codex starts rollouts in now: a new one changes them."""
+    times = []
+    for days in (-1, 0, 1):  # its local date, which can turn meanwhile
+        folder = home / "sessions" / time.strftime("%Y/%m/%d", time.localtime(time.time() + days * 86400))
+        try:
+            times.append(folder.stat().st_mtime_ns)
+        except OSError:
+            times.append(None)
+    return times
 
 
 def codex_references(home):
@@ -460,10 +492,7 @@ def codex_thread_used(home, native_id, target, references=None):
 
     Anything missing or unreadable counts as used, so an unknown layout never allows a delete.
     """
-    def newest(pattern):
-        found = sorted(home.glob(pattern), key=lambda p: int(re.sub(r"\D", "", p.stem) or 0))
-        return found[-1] if found else None
-    state, history = newest("state_*.sqlite"), newest("thread_history_*.sqlite")
+    state, history = codex_app.newest_database(home, "state_*.sqlite"), codex_app.newest_database(home, "thread_history_*.sqlite")
     if state is None:
         return True
     try:
@@ -507,7 +536,7 @@ def codex_thread_used(home, native_id, target, references=None):
                 ("state_*.sqlite", "thread_attachments", "SELECT 1 FROM thread_attachments WHERE thread_id=? LIMIT 1"),
                 ("state_*.sqlite", "thread_spawn_edges",
                  "SELECT 1 FROM thread_spawn_edges WHERE parent_thread_id=?1 OR child_thread_id=?1 LIMIT 1")):
-            database = newest(pattern)
+            database = codex_app.newest_database(home, pattern)
             if database is None:
                 continue
             with contextlib.closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
@@ -651,9 +680,15 @@ def execute(args):
         return 0
     if args.command == "hook":
         return run_hook(args, adapters, config, directory)
+    if args.command == "clean-imports":
+        return clean_imports(args, adapters, config, directory)
     queued = args.command == "sync" and args.queued and not args.dry_run
     args.engine_ready = False
-    args.after_release = []
+    args.after_release, args.codex_imports = [], {}
+
+    def list_imports():
+        everything = args.command == "sync" and not any((args.project, args.session, args.source, args.to_codex, args.queued))
+        codex_app.list_imports(directory, adapters, config, args.codex_imports, everything)
     try:
         status, pending_launch = run_locked(args, adapters, config, directory, QUEUED_LOCK_WAIT if queued else 0)
     except Busy:
@@ -665,7 +700,9 @@ def execute(args):
             return 0  # uninstalled while waiting: queue nothing into the purged state
         if args.project or args.for_hook:
             add_pending(directory, {"project": args.project, "hook": args.for_hook})
-        return drain_after_release(args, adapters, config, directory)
+        status = drain_after_release(args, adapters, config, directory)
+        list_imports()
+        return status
     except Exception:
         # This process held the lock and failed after its engine was ready: requests queued
         # meanwhile go to a detached sync, which can take them. A failure to open the index (or a
@@ -687,6 +724,8 @@ def execute(args):
         else:
             # Requests queued while this command held the lock; a detached sync takes them.
             hand_on_pending(args, directory)
+        if not pending_launch:  # Codex lists what it opens itself
+            list_imports()
     if pending_launch:
         # Ctrl-C belongs to the interactive harness. A no-op handler (unlike SIG_IGN)
         # is reset to the default in the child on exec.
@@ -862,6 +901,25 @@ def drain_pending(engine, directory, args):
     return results, taken
 
 
+def clean_imports(args, adapters, config, directory):
+    """See cleanup. It takes no lock, and prints each copy as it goes."""
+    servers = {}
+
+    def tell(entry):
+        write_output("{}  {}  {:.1f} KB  {} ({}): {}".format(entry["destination"], entry["native_id"], entry["bytes"] / 1e3,
+                                                             entry["source"], entry["reason"], " ".join(entry["title"].split())[:60]))
+    try:
+        report = cleanup.clean(directory, adapters, codex_delete(adapters, servers), args.dry_run,
+                               tell=None if args.json or args.quiet else tell, harnesses=native_from(config))
+    finally:
+        for server in servers.values():
+            if server is not None:
+                server.close()
+    emit(report if args.json else "{} {} unused import(s), {:.1f} MB; kept {} that changed, are recent or may be in use".format(
+        "Would remove" if args.dry_run else "Removed", len(report["removed"]), report["bytes_freed"] / 1e6, len(report["kept"])), args)
+    return 0
+
+
 def drain_after_release(args, adapters, config, directory):
     """Requests queued after the last drain but before the lock was released."""
     status = 0
@@ -873,6 +931,7 @@ def drain_after_release(args, adapters, config, directory):
                 if config_removed(args):
                     return status  # uninstalled meanwhile: nothing to drain, nothing to recreate
                 engine = Engine(adapters, directory, False, config)
+                engine.codex_imports = args.codex_imports
                 try:
                     taken = drain_pending(engine, directory, args)[1]
                     report_errors(engine, args)
@@ -908,6 +967,7 @@ def run_locked(args, adapters, config, directory, wait=0):
         if config_removed(args):
             raise SyncError("the configuration was removed while waiting for the sync lock (uninstalled?); nothing done")
         engine = Engine(adapters, directory, args.dry_run, config)
+        engine.codex_imports = args.codex_imports
         if args.command == "sync":
             engine.errors += args.plugin_errors
         args.engine_ready = True

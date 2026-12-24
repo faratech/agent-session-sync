@@ -96,7 +96,7 @@ class _WouldFree:
         return stat.st_size if self.seen[key] == stat.st_nlink else 0
 
 
-def _unlink(path):
+def unlink(path):
     """Whether path is gone: one file that cannot be removed (a lock, permissions) must not stop retention."""
     try:
         Path(path).unlink()
@@ -229,7 +229,7 @@ def native_copies(store, settle, harnesses, cutoff=None, gone=()):
         items.append((rowid, route, str(destination).split("@", 1)[0], item))
         # Only a finished import supersedes others: an interrupted newer one may never exist.
         if item.get("state") == "complete" and (route not in newest or rowid > newest[route][0]):
-            newest[route] = (rowid, item.get("source_revision"), item.get("renderer_version"))
+            newest[route] = (rowid, item.get("source_revision"), item.get("renderer_version"), item["target"])
 
     def current(rowid, route, item):
         # The newest finished import of a route, anything after it, and every import of the same
@@ -245,39 +245,46 @@ def native_copies(store, settle, harnesses, cutoff=None, gone=()):
             # An older rendering of the same revision (an upgrade), or a handoff the user asked
             # for: kept through the retention window, then one copy per conversation remains.
             written = _mtime(Path(item["context"]).with_name("manifest.json")) if isinstance(item.get("context"), str) else None
-            return cutoff is None or (written is not None and written >= cutoff)
+            return cutoff is None or (written is not None and written >= cutoff) or not any(p.is_file() for p in native_places(top[3]))
         return False
     protected = {os.path.normpath(item["target"]) for rowid, route, _, item in items if current(rowid, route, item)}
     for rowid, route, harness, item in items:
-        path = Path(item["target"])
-        if current(rowid, route, item) or harness not in harnesses or os.path.normpath(str(path)) in protected:
+        if current(rowid, route, item) or harness not in harnesses or os.path.normpath(item["target"]) in protected:
             continue
-        if path.suffix != ".jsonl" or not path.stem.endswith(item["native_id"]):
-            continue
-        if harness == "claude" and path.parent.parent.name != "projects":
-            continue
-        if harness == "codex" and (len(path.parts) < 5 or path.parts[-5] != "sessions" or not path.name.startswith("rollout-")):
-            continue
-        # Codex compresses cold rollouts into a .zst beside the (then removed) plain file.
-        compressed = Path(str(path) + ".zst")
-        plain = path.is_file() and path not in gone
-        if plain and compressed.is_file():
-            continue  # twins may differ (a continuation in the .zst); compressed_duplicates goes first
-        stored = path if plain else compressed
-        try:
-            stat = stored.stat()
-            if not stored.is_file() or stat.st_mtime >= settle:
-                continue
-            # Touched after its manifest: continued. Rejected cheaply, without reading a grown file
-            # (Codex keeps a rollout's modification time when it compresses it).
-            written = _mtime(Path(item["context"]).with_name("manifest.json")) if isinstance(item.get("context"), str) else None
-            if written is not None and stat.st_mtime > written + TOUCH_SLACK_SECONDS:
-                continue
-            if not unchanged(stored, item):
-                continue
-        except (OSError, SyncError):
-            continue
-        yield path, stat, harness, route[1], item["native_id"], stored, dict(item, source_key=route[0])
+        copy = settled_copy(item, harness, settle, gone)
+        if copy:
+            path, stat, stored = copy
+            yield path, stat, harness, route[1], item["native_id"], stored, dict(item, source_key=route[0])
+
+
+def settled_copy(item, harness, settle, gone=()):
+    """(plain path, stat, stored file) of an import that is named for its native id inside the
+    harness's history layout, has settled, and still holds exactly what was written; else None."""
+    path = Path(item["target"])
+    if path.suffix != ".jsonl" or not path.stem.endswith(item["native_id"]):
+        return None
+    if harness == "claude" and path.parent.parent.name != "projects":
+        return None
+    if harness == "codex" and (len(path.parts) < 5 or path.parts[-5] != "sessions" or not path.name.startswith("rollout-")):
+        return None
+    # Codex compresses cold rollouts into a .zst beside the (then removed) plain file.
+    compressed = Path(str(path) + ".zst")
+    plain = path.is_file() and path not in gone
+    if plain and compressed.is_file():
+        return None  # twins may differ (a continuation in the .zst); compressed_duplicates goes first
+    stored = path if plain else compressed
+    try:
+        stat = stored.stat()
+        if not stored.is_file() or stat.st_mtime >= settle:
+            return None
+        # Touched after its manifest: continued. Rejected cheaply, without reading a grown file
+        # (Codex keeps a rollout's modification time when it compresses it).
+        written = _mtime(Path(item["context"]).with_name("manifest.json")) if isinstance(item.get("context"), str) else None
+        if written is not None and stat.st_mtime > written + TOUCH_SLACK_SECONDS:
+            return None
+        return (path, stat, stored) if unchanged(stored, item) else None
+    except (OSError, SyncError):
+        return None
 
 
 def still_superseded(directory, copy):
@@ -563,7 +570,7 @@ def prune(store, directory, retention_days=DEFAULT_RETENTION_DAYS, dry_run=False
                 # Codex's own deletion also removes the session from its thread index.
                 if not delete(destination, native_id, path) or path.exists() or Path(str(path) + ".zst").exists():
                     continue
-            elif not _unlink(path):
+            elif not unlink(path):
                 continue
         report["native_copies_removed"] += 1
         report["native_bytes_freed"] += stat.st_size
@@ -606,7 +613,7 @@ def prune(store, directory, retention_days=DEFAULT_RETENTION_DAYS, dry_run=False
                 readable = snapshot.with_suffix(".md")
                 size = freed(snapshot) + freed(readable)
                 # The .json goes last: it is what the next prune finds, should the .md be locked.
-                if not dry_run and not (_unlink(readable) and _unlink(snapshot)):
+                if not dry_run and not (unlink(readable) and unlink(snapshot)):
                     continue
                 report["bytes_freed"] += size
                 report["archives_removed"] += 1
@@ -626,7 +633,7 @@ def remove_temporaries(directory, settle, dry_run, report, emptied=()):
             if written is None or written >= settle or path.parent in emptied or not path.is_file():
                 continue
             size = _freed(path)
-            if not dry_run and not _unlink(path):
+            if not dry_run and not unlink(path):
                 continue
             report["temporary_files_removed"] += 1
             report["bytes_freed"] += size
@@ -655,7 +662,7 @@ def collect_blobs(archives, removed, settle, dry_run, report):
         if written is None or written >= settle:
             continue
         size = _freed(blob)
-        if not dry_run and not _unlink(blob):
+        if not dry_run and not unlink(blob):
             continue
         report["blobs_removed"] += 1
         report["blob_bytes_freed"] += size

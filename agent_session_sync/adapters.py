@@ -844,9 +844,11 @@ class Antigravity(Adapter):
 
     def discover(self):
         subagents = self.subagents()
+        return (ref for ref in self.conversations() if ref.native_id not in subagents)
+
+    def conversations(self):
+        """Every conversation, those of subagents too."""
         for directory in sorted((self.home / "brain").glob("*/.system_generated/logs")):
-            if directory.parent.parent.name in subagents:
-                continue
             path = directory / "transcript_full.jsonl"
             if not path.exists():
                 path = directory / "transcript.jsonl"

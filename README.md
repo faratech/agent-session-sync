@@ -82,6 +82,16 @@ No per-switch handoff command is required:
 | Antigravity (`agy`) | Latest foreign conversation for the workspace injected by a new-session hook |
 | GitHub Copilot CLI (`copilot`) | Latest foreign conversation for the project injected by a new-session hook |
 
+`codex resume` lists only the threads in Codex's own database, and Codex does not
+notice a new rollout by itself. After a sync that imported a conversation, this tool
+therefore runs `codex app-server` for a moment and has Codex read the new threads,
+which adds them to that list. This uses no credentials, network or model, and happens
+after the sync lock is released. Each new state of a conversation is a new import, so
+while you keep working in the other app, the list gets the next one when you pause for
+five minutes, or after half an hour. Imports that are still missing are tried again
+once an hour. Set `list_codex_imports` to `false` in the config file to leave this out;
+`codex resume <id>` opens an import that is not listed too.
+
 Only a conversation active within the last `auto_handoff_max_age_hours` (default
 2; `null` removes the limit) is injected. An older one is usually unrelated to the
 task a new session starts. A session that started with injected context is
@@ -400,6 +410,23 @@ the whole thread, it runs only in these conditions:
 With no Codex index to check, nothing is deleted. Codex deletions take seconds each, so
 they run after the sync lock is released, and each copy is checked again right before
 it goes.
+
+Releases before 2.3.0 also imported conversations that sync leaves out now: Claude
+sessions a program started and nobody typed in, and Antigravity subagents. Prune keeps
+the newest import of each. To remove them once:
+
+```sh
+agent-session-sync clean-imports --dry-run  # list every copy that would go
+agent-session-sync clean-imports            # remove them
+```
+
+It removes a copy under the same conditions as prune (unchanged, over an hour old, no
+sign of use in Codex, allowed by `prune_native_copies`) and only while its source
+conversation is still on disk and can be read in full. A copy stays when you asked for
+that handoff, when you renamed the source, when the copy holds a prompt, or when a
+release before 2.2.0 made it, because those did not record which handoffs you asked
+for. The command does not hold up syncs, checks each copy again right before it goes,
+and can be stopped and run again.
 
 Set `prune_native_copies` to `false` to keep every copy, or to a list such as
 `["claude"]` to limit it to some destinations. Prune also drops index entries for

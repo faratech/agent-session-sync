@@ -245,6 +245,8 @@ class Engine:
         self.rollouts = {}
         # Sources the last scan for a sync found nothing to hand off in: (key, path, stamp).
         self.skips = []
+        # Per Codex endpoint, the current imports its syncs made or found complete (see imported).
+        self.codex_imports = {}
 
     def close(self):
         self.store.close()
@@ -780,7 +782,7 @@ class Engine:
                 "context": str(folder / "context.md"), "workspace": resolved_workspace(session.workspace),
                 "updated": session.updated, "issues": issues, "state": "planned"}
         item.update(renderer_version=RENDER_VERSION, note=note)
-        if explicit:
+        if explicit or (self.store.transfer(transfer_id) or {}).get("explicit"):
             # Asked for by the user (handoff, open, sync --session): kept through the retention window.
             item["explicit"] = True
         serialization = {} if _serialization is None else _serialization
@@ -931,7 +933,24 @@ class Engine:
         return dict(item, baseline_sha=event_fingerprint(events[:item["baseline_count"]]))
 
     def handoff(self, session, destination, **kwargs):
-        return self.apply(*self.plan(session, destination, **kwargs))
+        return self.imported(self.apply(*self.plan(session, destination, **kwargs)), True)
+
+    def imported(self, item, written):
+        """Remember a complete Codex import, which Codex does not list by itself (see codex_app)."""
+        adapter = self.adapters.get(item.get("destination"))
+        if (item.get("mode") == "native" and isinstance(item.get("native_id"), str) and adapter is not None
+                and adapter.installation.harness == "codex" and adapter.installation.executable):
+            imports, asked = self.codex_imports.setdefault(adapter.endpoint, {}), bool(item.get("explicit") or item.get("note"))
+            # A newer revision takes the place of an older one; a handoff the user asked for stands beside them.
+            key = item["native_id"] if asked else item["source_key"]
+            before = imports.get(key)
+            try:
+                updated = instant(item["updated"]).timestamp() if item.get("updated") else 0
+            except (ValueError, OverflowError):
+                updated = 0
+            imports[key] = {"id": item["native_id"], "source": item["source_key"], "updated": updated, "asked": asked,
+                            "written": written or bool(before and before["id"] == item["native_id"] and before["written"])}
+        return item
 
     def archived_earlier(self, source_key, destination, revision):
         """An import of this revision on this route, made by an earlier renderer, that the user
@@ -1106,13 +1125,14 @@ class Engine:
                             # The source returned to this revision: its transfer is the route's
                             # newest again (prune keeps the newest, so it must not lose that place).
                             self.store.save_transfer(stored)
+                        self.imported(stored, False)
                         continue
                     if target.native_import and self.archived_earlier(session.key, target.endpoint, revision):
                         continue
                     if full_session is None:
                         full_session = self.load_sync_summary(session)
-                    results.append(self.apply(*self.plan(full_session, target.endpoint, budget=route_budget,
-                                                         _revision=revision, _serialization=serialization)))
+                    results.append(self.imported(self.apply(*self.plan(
+                        full_session, target.endpoint, budget=route_budget, _revision=revision, _serialization=serialization)), True))
                 except (OSError, SyncError, ValueError) as exc:
                     self.errors.append("{} -> {}: {}".format(session.key, target.endpoint, exc))
                     failed = True
