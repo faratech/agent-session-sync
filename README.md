@@ -234,9 +234,9 @@ Writes are atomic and deterministic, and sync runs share a lock. Continued or
 unfamiliar destinations are never overwritten, and a native history that already
 exists is never rewritten. Symlinked destinations are written through. An unfinished final JSONL record
 is deferred. A record torn by an interleaved writer, or cut short by a crash
-before the writer continued, is dropped and reported as a session issue; other
-malformed transcripts are refused. Dry runs create no state, locks, archives, or
-hooks.
+before the writer continued, is dropped and reported as a session issue; every
+complete record on the same line is kept. Other malformed transcripts are refused.
+Dry runs create no state, locks, archives, or hooks.
 
 Antigravity's full transcript is preferred over its compact transcript. Its
 workspace comes from `history.jsonl`, `cache/conversation_metadata.json`, and

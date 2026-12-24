@@ -330,47 +330,55 @@ def read_records(path):
         end = raw.find(b"\n", start)
         last = end < 0
         index += 1
-        chunk, bad = (raw[start:] if last else raw[start:end]), None
+        chunk, bad, cut = (raw[start:] if last else raw[start:end]), None, None
+        start = end + 1
         try:
             line = chunk.decode("utf-8")
         except UnicodeDecodeError as exc:
-            if last:
-                # A record still being written can end inside a multibyte character.
-                issues.append("incomplete trailing record deferred")
-                break
             # A record cut short or torn inside a multibyte character: keep the bad bytes as lone
             # surrogates (strict decoding never yields them) and let the recovery below decide.
             bad = SyncError("invalid UTF-8 in {}: line {}: {}".format(path, index + 1, exc))
             line = chunk.decode("utf-8", "surrogateescape")
-        start = end + 1
         if not line.strip(" \t\r"):
             continue
+        # The last record can still be being written, up to the middle of a multibyte character.
+        unfinished = last and (bad is not None or not line.endswith("\r"))
         try:
             found = [loads(line)]
             if bad is not None:
                 raise bad  # invalid bytes inside a record that is otherwise complete
-        except ValueError as exc:
-            if last and not line.endswith(("\n", "\r")):
+        except (ValueError, SyncError) as exc:
+            notes = []
+            try:
+                salvaged = None if exc is bad else salvage(line, bad, notes, index + 1)
+            except SyncError:
+                if not unfinished:
+                    raise
+                salvaged = None
+            if salvaged is not None and (salvaged[0] or truncated is None and not unfinished):
+                found, cut = salvaged
+                issues.extend(notes)
+            elif unfinished:
                 issues.append("incomplete trailing record deferred")
                 break
-            found = salvage(line, bad, issues, index + 1)
-            if found is None and not isinstance(exc, json.JSONDecodeError):
-                raise SyncError("invalid JSON at {}:{}: {}".format(path, index + 1, exc))
-            if found is None:
-                # Power loss can also leave NUL padding where the rest of the record should be.
-                cut_short = exc.msg.startswith("Unterminated string") or exc.pos >= len(line.rstrip(" \t\r\x00")) \
-                    or cut_in_token(line, exc.pos) or cut_in_escape(line, exc)
-                if not cut_short or truncated is not None:
-                    raise SyncError("invalid JSON at {}:{}: {}".format(path, index + 1, exc))
+            elif exc is bad:
+                raise
+            elif truncated is None and cut_short(line, exc):
                 # A crash can cut a record short; it is skipped only once the writer is seen to continue.
                 truncated = (index + 1, exc)
                 continue
+            else:
+                raise SyncError("invalid JSON at {}:{}: {}".format(path, index + 1, exc))
         if any(not isinstance(record, dict) for record in found):
             raise SyncError("expected object at {}:{}".format(path, index + 1))
-        if truncated is not None:
+        if truncated is not None and found:
             issues.append("record cut short at line {} dropped; later records were kept".format(truncated[0]))
             truncated = None
         records.extend(found)
+        if cut is not None and unfinished:
+            issues.append("incomplete trailing record deferred")
+        elif cut is not None:
+            truncated = (index + 1, cut)
     if truncated is not None:
         raise SyncError("invalid JSON at {}:{}: {}".format(path, truncated[0], truncated[1]))
     return records, issues, digest(raw)
@@ -652,7 +660,8 @@ def cut_in_escape(line, exc):
     tail = line.rstrip(" \t\r\x00")[exc.pos:]
     if exc.msg.startswith("Invalid \\escape"):
         return tail == "\\"
-    return exc.msg.startswith("Invalid \\uXXXX escape") and re.fullmatch(r"\\?u[0-9a-fA-F]{0,3}", tail) is not None
+    # Older Pythons report an escape that is complete but ends the line, too.
+    return exc.msg.startswith("Invalid \\uXXXX escape") and re.fullmatch(r"\\?u[0-9a-fA-F]{0,4}", tail) is not None
 
 
 def cut_in_token(line, position):
@@ -667,94 +676,121 @@ def cut_in_token(line, position):
 ESCAPED_BYTE = re.compile("[\udc80-\udcff]")
 
 
-def torn_suffix(line, after=1):
-    """(object, its offset) for the complete object ending a line whose start was cut off by
-    another writer, unscrubbed; None when there is none."""
-    end = len(line.rstrip(" \t\r"))
-    decoder = json.JSONDecoder()
-    absorbed = None  # whether the cut record parses to the end of the line (computed once, if needed)
-    # The decoding work actually done is bounded: a deeply nested cut record, whose every candidate
-    # parses to the end of the line, is left to the cut-short / invalid-JSON handling instead of
-    # quadratic work; many small nested objects cost only their own length.
-    examined, bound = 0, 32 * len(line) + 4096
-    for match in re.finditer(r'\{\s*"', line):
-        if match.start() < after:
-            continue
-        before = match.start() - 1
-        while before >= 0 and line[before] in " \t\r\x00":
-            before -= 1
-        if before >= 0 and line[before] in ":,[":
-            # After ':' ',' or '[' an object may be a value inside the cut record: it is one only
-            # when the cut record is a valid JSON prefix up to the end of the line (a cut inside a
-            # string, or after an object's comma, cannot end in a value).
-            if absorbed is None:
-                first = line.find("{", max(after - 1, 0))
-                try:
-                    decoder.raw_decode(line, first if first >= 0 else 0)
-                    absorbed = False
-                except ValueError as exc:
-                    absorbed = getattr(exc, "pos", -1) >= end
-                except RecursionError:
-                    absorbed = True  # too deep to judge: as before, its nested objects are not records
-            if absorbed:
-                continue
-        if examined > bound:
+def cut_short(line, exc):
+    """Whether a JSON error is a record that ends too early, not one that is malformed."""
+    # Power loss can also leave NUL padding where the rest of the record should be.
+    return exc.msg.startswith("Unterminated string") or exc.pos >= len(line.rstrip(" \t\r\x00")) \
+        or cut_in_token(line, exc.pos) or cut_in_escape(line, exc)
+
+
+# What can stand between the records of one line, and how a record starts.
+PADDING = re.compile("[ \t\r\0]*")
+RECORD_START = re.compile(r'\{\s*"')
+# What a cut record can leave from the place where its JSON fails up to the cut.
+TORN_TOKEN = re.compile(PARTIAL_TOKEN.pattern + r"|\\?(?:u[0-9a-fA-F]{0,4})?")
+
+
+def next_start(line, position, failed):
+    """(offset, whether only a record can start there) of the next object in a line whose JSON from
+    position on fails at failed (None: at an unknown place); None when there is none.
+
+    A cut record is valid JSON up to the cut or up to the token it was cut in, so it fails right where the
+    next record starts. One cut inside a string takes that record's "{" into the string, which then ends
+    at the record's first quote.
+    """
+    if failed is not None:
+        opening = line.rfind("{", position + 1, failed)
+        if opening >= 0 and RECORD_START.fullmatch(line, opening, failed):
+            return opening, True
+    match = RECORD_START.search(line, position + 1 if failed is None else failed)
+    if match is None:
+        return None
+    return match.start(), failed is not None and bool(TORN_TOKEN.fullmatch(line[failed:match.start()].rstrip(" \t\r\x00")))
+
+
+def complete_records(line):
+    """The complete records on a damaged line, in order: ([(object, start, stop)], how many of them
+    follow a dropped fragment (None: nothing was dropped), the JSON error of a record cut short at
+    the end or None). None when the line is one cut record, or malformed in another way.
+
+    An object that can be a value inside a cut record is taken for one: nothing tells them apart.
+    """
+    decoder, end = json.JSONDecoder(), len(line.rstrip(" \t\r\x00"))
+    position = PADDING.match(line).end()
+    kept, successors = [], 0 if "\0" in line[:position] else None
+    # position follows a complete record; or nothing but cut records since one; it can be a value inside a fragment
+    joined, torn, nested = True, True, False
+    # The work is bounded. A cut record is decoded up to the next one only, so many of them cost the
+    # length of the line; what fails at an unknown place (nested too deeply) is scanned to the end.
+    work, bound = 0, 32 * len(line) + 4096
+    while position < end:
+        if work > bound:
             return None
+        error = failed = None
+        deep = False
         try:
-            value, stop = decoder.raw_decode(line, match.start())
-        except ValueError as exc:
-            # An unterminated string (or a plain ValueError) was scanned to the end of the line.
-            partial = isinstance(exc, json.JSONDecodeError) and not exc.msg.startswith("Unterminated string")
-            examined += (max(exc.pos, match.start() + 1) if partial else end) - match.start()
-            continue
-        except RecursionError:
-            examined += end - match.start()
-            continue
-        examined += stop - match.start()
-        if stop == end and isinstance(value, dict):
-            return value, match.start()
-    return None
+            value, stop = decoder.raw_decode(line, position)
+        except json.JSONDecodeError as exc:
+            error, failed = exc, max(exc.pos, position + 1)
+            # An unterminated string was scanned to the end; creating the error scans the line up to it.
+            work += (end if exc.msg.startswith("Unterminated string") else failed) - position + failed // 32
+        except (ValueError, RecursionError) as exc:
+            deep = isinstance(exc, RecursionError)
+            work += end - position
+        else:
+            work += stop - position
+            following = PADDING.match(line, stop).end()
+            # After a fragment, an object that JSON continues behind is a value in something damaged.
+            if isinstance(value, dict) and (joined or following >= end or not nested and line[following] not in ",:]}"):
+                kept.append((value, position, stop))
+                successors = None if successors is None else successors + 1
+                position, joined, torn, nested = following, True, True, False
+                continue
+            failed = stop
+        joined, following = False, position
+        while True:
+            found = next_start(line, following, failed) if failed is None or failed < end else None
+            if found is None:
+                cut = torn and error is not None and line[position] == "{" and cut_short(line, error)
+                return (kept, successors, error) if cut and (kept or successors is not None) else None
+            following, certain = found
+            before = following - 1
+            while line[before] in " \t\r\x00":
+                before -= 1
+            nested = not certain and line[before] in ":,["
+            if not (nested and deep):
+                break
+            failed = None  # inside a record nested too deeply to judge: its values are not records
+        position, successors, torn = following, successors or 0, torn and certain
+    return (kept, successors, None) if kept else None
 
 
 def salvage(line, bad, issues, number):
-    """Records recoverable from a line that is not one JSON object, or None.
+    """(records, JSON error of a record cut short after them or None) of a line that is not one JSON
+    object, or None when it is not several records either.
 
-    A complete record followed by NUL padding (a crash before the writer continued) is kept,
-    as is a complete record glued to the next one; otherwise the complete successor of a
-    record cut off by an interleaved writer is kept. A kept record holding bytes that were
-    not UTF-8 makes the line invalid (raises bad); this is checked before any scrubbing.
+    Interleaved writers and crashes leave several records on one line, some of them cut off, or NUL
+    padding. Every complete one is kept and only the fragments are dropped. A kept record holding
+    bytes that were not UTF-8 makes the line invalid (raises bad); this is checked before any scrubbing.
     """
-    kept, following = [], 1
-    try:
-        value, stop = json.JSONDecoder().raw_decode(line, 0)
-    except (ValueError, RecursionError):
-        value, stop = None, 0
-    if isinstance(value, dict) and stop < len(line):
-        following = stop + len(line[stop:]) - len(line[stop:].lstrip(" \t\r\x00"))
-        if following == len(line):
-            kept.append((value, 0, stop))
-            issues.append("NUL padding after the record at line {} ignored".format(number))
-        else:
-            successor = torn_suffix(line, following)
-            if successor is not None and successor[1] == following:
-                kept = [(value, 0, stop), (successor[0], following, len(line))]
-                issues.append("two records joined on line {} were split".format(number))
-    if not kept:
-        # After a complete leading record, look for a successor only past it.
-        successor = torn_suffix(line, following)
-        if successor is None:
-            return None
-        if isinstance(value, dict) and stop <= successor[1]:
-            kept.append((value, 0, stop))  # a complete leading record stays
-        kept.append((successor[0], successor[1], len(line)))
-        # Interleaved writers can leave a cut-off record glued to a complete one.
-        issues.append("torn record at line {} dropped; its complete successor was kept".format(number))
+    found = complete_records(line)
+    if found is None:
+        return None
+    kept, successors, cut = found
     if bad is not None and any(ESCAPED_BYTE.search(line, start, stop) for _, start, stop in kept):
         raise bad
     try:
-        return [scrub(value) if SURROGATE_ESCAPE.search(line, start, stop) else value for value, start, stop in kept]
+        records = [scrub(value) if SURROGATE_ESCAPE.search(line, start, stop) else value for value, start, stop in kept]
     except RecursionError:
         return None  # nested too deeply to be a record; refused like any invalid line
+    if successors is not None:
+        issues.append("torn record at line {} dropped; {}".format(
+            number, "its complete successor was kept" if successors == 1 else "the complete records beside it were kept"))
+    elif len(kept) > 1:
+        issues.append("{} records joined on line {} were split".format("two" if len(kept) == 2 else len(kept), number))
+    elif cut is None:
+        issues.append("NUL padding after the record at line {} ignored".format(number))
+    return records, cut
 
 
 def native_places(target):

@@ -18,7 +18,7 @@ WORKSPACE_UNKNOWN = "workspace unknown; supply workspace_map or capture a hook n
 # Marks a Claude session a host program started and no user has prompted yet.
 HOST_STARTED = "started by a host program without a user prompt"
 # Bump when a built-in parser's output changes so cached parses are refreshed.
-PARSER_VERSION = 5
+PARSER_VERSION = 6
 
 
 @dataclass
