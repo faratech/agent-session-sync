@@ -20,13 +20,15 @@ changed blob is an error, never a silent loss.
 import base64
 import binascii
 import hashlib
+import itertools
 import json
 import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .io import SyncError, atomic_write, json_bytes, loads
+from .io import Streamed, SyncError, atomic_write, json_bytes, loads, serializing, session_json
+from .model import Session, event_fields
 
 ARCHIVE_VERSION = 2
 MIN_BLOB_CHARS = 64 * 1024
@@ -40,14 +42,21 @@ V2_HEAD = b'"archive_version"'
 
 @dataclass(frozen=True)
 class Blob:
-    """Content-addressed bytes: an existing file of the same size is the same blob."""
-    data: bytes
+    """Content-addressed bytes: an existing file of the same size is the same blob. Decoded from
+    the session's own string only when needed, so a session's images are not all held twice."""
+    source: str
+    start: int
+    size: int
+
+    @property
+    def data(self):
+        return base64.b64decode(self.source[self.start:])
 
 
 def write_blob(path, blob):
     path = Path(path)
     try:
-        if path.stat().st_size == len(blob.data):
+        if path.stat().st_size == blob.size:
             return
     except OSError:
         pass
@@ -62,60 +71,55 @@ def _extension(media):
     return subtype or "img"
 
 
-def _split(value):
-    """(prefix, decoded image) for a canonical base64 image data URL, else None."""
-    if len(value) < MIN_BLOB_CHARS or not value[:11].lower() == "data:image/":
-        return None
-    match = PREFIX.match(value, 0, 512)
-    if not match:
-        return None
-    payload = value[match.end():]
-    try:
-        raw = base64.b64decode(payload, validate=True)
-    except (binascii.Error, ValueError):
-        return None
-    # Only a payload that re-encodes to the same text can be restored byte for byte.
-    if base64.b64encode(raw).decode("ascii") != payload:
-        return None
-    return match.group(0), raw
+@serializing()
+def archive_bytes(session):
+    """The archive file for a session (Streamed) and the blobs it references ({file name: Blob})."""
+    entries, blobs, moved = [], {}, {}
 
-
-def externalize(document):
-    """(archive document, {file name: Blob}). Without large images the document is returned as-is."""
-    entries, blobs = [], {}
+    def move(value, path):
+        match = PREFIX.match(value, 0, 512)
+        if not match:
+            return value
+        start = match.end()
+        payload = value[start:]
+        try:
+            raw = base64.b64decode(payload, validate=True)
+        except (binascii.Error, ValueError):
+            return value
+        # Only a payload that re-encodes to the same text can be restored byte for byte.
+        if base64.b64encode(raw).decode("ascii") != payload:
+            return value
+        sha = hashlib.sha256(raw).hexdigest()
+        name = "{}.{}".format(sha, _extension(match.group(0)[5:].split(";", 1)[0].lower()))
+        reference = "../{}/{}".format(BLOB_DIR, name)
+        blobs[name] = Blob(value, start, len(raw))
+        entries.append({"path": path, "file": reference, "prefix": value[:start], "sha256": sha})
+        return reference
 
     def walk(value, path):
         if isinstance(value, str):
-            split = _split(value)
-            if split is None:
-                return value
-            prefix, raw = split
-            sha = hashlib.sha256(raw).hexdigest()
-            name = "{}.{}".format(sha, _extension(prefix[5:].split(";", 1)[0].lower()))
-            reference = "../{}/{}".format(BLOB_DIR, name)
-            blobs[name] = Blob(raw)
-            entries.append({"path": list(path), "file": reference, "prefix": prefix, "sha256": sha})
-            return reference
-        if isinstance(value, list):
+            return value if len(value) < MIN_BLOB_CHARS else move(value, path)
+        if isinstance(value, (list, tuple)):
             return [walk(item, path + [index]) for index, item in enumerate(value)]
         if isinstance(value, dict):
             return {key: walk(item, path + [key]) for key, item in value.items()}
         return value
 
-    converted = walk(document, [])
-    if not entries:
-        return document, {}
-    if not isinstance(converted, dict) or "archive_version" in converted or "blobs" in converted:
-        raise SyncError("archive document already carries archive fields")
-    converted["archive_version"] = ARCHIVE_VERSION
-    converted["blobs"] = entries
-    return converted, blobs
+    def stored(index, event):
+        """An event as the archive holds it. Only one with an image is kept (in moved); the others are
+        made again when they are written, so a long conversation is not held twice."""
+        return moved[index] if index in moved else event_fields(event)
 
-
-def archive_bytes(session):
-    """The archive file for a session and the blobs it references ({file name: Blob})."""
-    document, blobs = externalize(session.to_dict())
-    return json_bytes(document), blobs
+    for index, event in enumerate(session.events):
+        found = len(entries)
+        value = walk(event_fields(event), ["events", index])
+        if len(entries) > found:
+            moved[index] = value
+    head = walk(session.head(), [])
+    if entries:
+        head.update(archive_version=ARCHIVE_VERSION, blobs=entries)
+    json_bytes(head)  # what cannot be serialized is refused here, before any file is written
+    return Streamed(lambda: session_json(head, map(stored, itertools.count(), session.events))), blobs
 
 
 def blob_dir(archive):
@@ -222,10 +226,15 @@ def is_v2(path):
         return V2_HEAD in stream.read(64)
 
 
+def portable(session):
+    """The version 1 bytes of a session, in pieces."""
+    return session_json(session.head(), map(event_fields, session.events))
+
+
 def compact_archives(directory, dry_run=False):
     """Convert version 1 archives that inline large images to version 2, in place.
 
-    Each conversion is verified to restore the same document before the file is
+    Each conversion is verified to restore the same session before the file is
     replaced, and the file keeps its modification time, which prune relies on.
     """
     archives = Path(directory) / "archives"
@@ -242,20 +251,21 @@ def compact_archives(directory, dry_run=False):
             if b"data:image/" not in raw:
                 continue
             try:
-                original = loads(raw)
-            except ValueError:
+                original = Session.from_dict(loads(raw))
+            except (SyncError, ValueError):
                 continue
-            converted, blobs = externalize(original)
+            content, blobs = archive_bytes(original)
             if not blobs:
                 continue
-            data = json_bytes(converted)
+            data = b"".join(content)
             folder = blob_dir(snapshot)
             if not dry_run:
                 for name, blob in blobs.items():
                     if not (folder / name).is_file():
                         report["blobs_written"] += 1
                     write_blob(folder / name, blob)
-                if internalize(loads(data), snapshot) != original:
+                restored = Session.from_dict(internalize(loads(data), snapshot))
+                if any(old != new for old, new in itertools.zip_longest(portable(original), portable(restored))):
                     raise SyncError("archive conversion does not restore the original: {}".format(snapshot))
                 stat = snapshot.stat()
                 atomic_write(snapshot, data, replace=True)

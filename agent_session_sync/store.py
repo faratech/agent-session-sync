@@ -10,8 +10,8 @@ import zlib
 from contextlib import contextmanager
 from pathlib import Path
 
-from .io import SyncError, atomic_write, loads, normalized_workspace, zstd_content_size
-from .model import Session, imported_snapshot
+from .io import SyncError, atomic_write, loads, normalized_workspace, utf8_pieces, zstd_content_size
+from .model import Session, imported_snapshot, json_parts
 
 APPLICATION_ID = 0x41535359
 BACKUP_BUSY_TIMEOUT = 5.0
@@ -22,12 +22,19 @@ COMPRESS_OVER = 4096
 COMPRESSED = b"z1:"
 
 
-def encode_document(text):
-    """A sessions.document value: plain JSON text, or z1:-prefixed zlib when larger than COMPRESS_OVER."""
-    data = text.encode("utf-8")
+def encode_document(strings):
+    """A sessions.document value from the strings its JSON text consists of: that text, or z1:-prefixed
+    zlib when larger than COMPRESS_OVER, compressed as it is made."""
+    pieces = utf8_pieces(strings)
+    data = next(pieces)
     if len(data) <= COMPRESS_OVER:
-        return text
-    return sqlite3.Binary(COMPRESSED + zlib.compress(data, 6))
+        return data.decode("utf-8")  # a first piece this short is the whole text
+    compressor, value = zlib.compressobj(6), bytearray(COMPRESSED)
+    while data:
+        value += compressor.compress(data)
+        data = next(pieces, b"")
+    value += compressor.flush()
+    return sqlite3.Binary(value)
 
 
 def decode_document(value):
@@ -240,6 +247,10 @@ class Store:
                 os.close(descriptor)
             self.db = sqlite3.connect(str(path))
         try:
+            # Hands write_session's document to its INSERT. SQLite would keep a copy of a bound
+            # parameter for as long as the statement is cached, beside those it makes to write the row.
+            self.documents = []
+            self.db.create_function("next_document", 0, self.documents.pop)
             if dry_run and path.exists():
                 self.copy_snapshot(path)
             self.db.row_factory = sqlite3.Row
@@ -441,7 +452,7 @@ class Store:
             return None
         value = dict(value, source_path=path)
         self.db.execute("UPDATE sessions SET source_path=?, stat=?, document=? WHERE key=?",
-                        (path, json.dumps(stat), encode_document(json.dumps(value)), key))
+                        (path, json.dumps(stat), encode_document([json.dumps(value)]), key))
         self.db.commit()
         return value
 
@@ -470,8 +481,10 @@ class Store:
 
     def write_session(self, session, stat, imported):
         session.validate()
-        self.db.execute("INSERT OR REPLACE INTO sessions (key, source_path, stat, document, imported, lineage) VALUES (?, ?, ?, ?, ?, ?)",
-                        (session.key, session.source_path, json.dumps(stat), encode_document(json.dumps(session.document())), int(imported),
+        self.documents[:] = [encode_document(json_parts(session))]
+        self.db.execute("INSERT OR REPLACE INTO sessions (key, source_path, stat, document, imported, lineage) "
+                        "VALUES (?, ?, ?, next_document(), ?, ?)",
+                        (session.key, session.source_path, json.dumps(stat), int(imported),
                          lineage_summary(session.provenance, len(session.events))))
         self.remember_workspace(session, stat)
 
@@ -498,7 +511,7 @@ class Store:
                 row = self.db.execute("SELECT document FROM sessions WHERE key=?", (key,)).fetchone()
                 if row is None or not isinstance(row[0], str):
                     continue
-                encoded = encode_document(row[0])
+                encoded = encode_document([row[0]])
                 if not isinstance(encoded, str):
                     self.db.execute("UPDATE sessions SET document=? WHERE key=?", (encoded, key))
                     rewritten += 1

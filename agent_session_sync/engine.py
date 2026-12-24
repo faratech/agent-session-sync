@@ -1,7 +1,6 @@
 """Harness-independent discovery, branching, transfer planning, and application."""
 import copy
 import functools
-import hashlib
 import json
 import os
 import re
@@ -15,9 +14,10 @@ from types import SimpleNamespace
 
 from .adapters import (Antigravity, BUILTINS, Codex, CommandAdapter, HOST_STARTED, PARSER_VERSION, SessionRef,
                        WORKSPACE_UNKNOWN, choose_title)
-from .blobs import Blob, archive_bytes, blob_dir, internalize, read_archive, write_blob
-from .io import SyncError, atomic_write, digest, json_bytes, loads, native_places, normalized_workspace, resolved_workspace, SharedArtifact, atomic_share, zstd_available
-from .model import MARKER, Session, Event, identity, markdown, instant
+from .blobs import Blob, archive_bytes, blob_dir, read_archive, write_blob
+from .io import (SharedArtifact, Streamed, SyncError, atomic_share, atomic_write, digest, file_pieces, file_sha, json_bytes, loads,
+                 native_places, normalized_workspace, resolved_workspace, utf8_pieces, zstd_available)
+from .model import MARKER, Session, Event, identity, instant, markdown_parts
 from .render import DEFAULT_BUDGET, RENDER_VERSION, compact, fits_hook_output, hook_output_limit, injection_budget, jsonl_bytes, native_plan
 from .store import Store
 
@@ -130,14 +130,6 @@ def file_stat(path):
     except (OSError, ValueError):
         return None
     return st if stat_module.S_ISREG(st.st_mode) else None
-
-
-def file_sha(path, chunk=1 << 20):
-    value = hashlib.sha256()
-    with open(str(path), "rb") as stream:
-        for block in iter(lambda: stream.read(chunk), b""):
-            value.update(block)
-    return value.hexdigest()
 
 
 def present(target):
@@ -835,21 +827,19 @@ class Engine:
             serialization["identity"] = (session.key, revision)
         if "archive" not in serialization:
             data, blobs = archive_bytes(session)
-            if archive.is_file():
-                existing = archive.read_bytes()
-                if existing != data:
-                    # An archive in another format (or an earlier writer's) is kept when it holds this revision.
-                    try:
-                        stored = Session.from_dict(internalize(loads(existing), archive))
-                    except ValueError as exc:
-                        raise SyncError("corrupt archive {}: {}".format(archive, exc))
-                    if stored.revision != revision:
-                        raise SyncError("archive identity mismatch: " + str(archive))
-                    data, blobs = existing, {}
+            if archive.is_file() and not data.matches(archive):
+                # An archive in another format (or an earlier writer's) is kept when it holds this revision.
+                try:
+                    stored = Session.from_dict(read_archive(archive)).revision
+                except ValueError as exc:
+                    raise SyncError("corrupt archive {}: {}".format(archive, exc))
+                if stored != revision:
+                    raise SyncError("archive identity mismatch: " + str(archive))
+                data, blobs = Streamed(lambda: file_pieces(archive)), {}
             serialization["archive"] = data
             serialization["blobs"] = {str(blob_dir(archive) / name): blob for name, blob in blobs.items()}
         if "markdown" not in serialization:
-            serialization["markdown"] = markdown(session).encode("utf-8")
+            serialization["markdown"] = Streamed(lambda: utf8_pieces(markdown_parts(session)))
         readable = archive.with_suffix(".md")
         # Blobs come first, so an archive never names a blob that is not written yet.
         files = dict(serialization.get("blobs", {}))

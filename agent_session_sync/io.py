@@ -1,5 +1,6 @@
 """Strict transcript reading and private, atomic artifact writes."""
 import codecs
+import contextlib
 import hashlib
 import json
 import os
@@ -125,30 +126,120 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def json_bytes(value):
+JSON = json.JSONEncoder(ensure_ascii=False, sort_keys=True, indent=2)
+
+
+@contextlib.contextmanager
+def serializing():
     try:
-        return (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+        yield
     except UnicodeEncodeError as exc:
         raise SyncError("value is not valid Unicode (lone surrogate): {}".format(exc))
     except RecursionError:
         raise SyncError("value is nested too deeply to serialize")
 
 
+def json_bytes(value):
+    with serializing():
+        return (JSON.encode(value) + "\n").encode("utf-8")
+
+
+def session_json(document, events):
+    """json_bytes(dict(document, events=list(events))) in pieces, encoding one event at a time."""
+    with serializing():
+        # An encoded string holds no raw line break, so only a top-level key follows one and two
+        # spaces, and an event encoded by itself needs nothing but its indentation.
+        head, tail = JSON.encode(dict(document, events=[])).split('\n  "events": []')
+
+        def text():
+            yield head + '\n  "events": ['
+            separator = "\n    "
+            for event in events:
+                yield separator + JSON.encode(event).replace("\n", "\n    ")
+                separator = ",\n    "
+            yield ("]" if separator == "\n    " else "\n  ]") + tail + "\n"
+        yield from utf8_pieces(text())
+
+
+def utf8_pieces(strings, size=1 << 20):
+    """The strings joined and encoded, in pieces of at least size characters (the last can be shorter)."""
+    held, length = [], 0
+    for value in strings:
+        held.append(value)
+        length += len(value)
+        if length >= size:
+            yield "".join(held).encode("utf-8")
+            held, length = [], 0
+    yield "".join(held).encode("utf-8")
+
+
+def file_pieces(path, size=1 << 20):
+    with open(str(path), "rb") as stream:
+        yield from iter(lambda: stream.read(size), b"")
+
+
+def file_sha(path):
+    value = hashlib.sha256()
+    for piece in file_pieces(path):
+        value.update(piece)
+    return value.hexdigest()
+
+
+def file_state(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+class Streamed:
+    """The content of a file, made in pieces each time it is needed: a long conversation's archive
+    is never in memory as a whole. pieces() returns the same bytes every time; their digest and
+    size are known once all were made."""
+
+    def __init__(self, pieces):
+        self.pieces, self.sha, self.size, self.verified = pieces, None, None, None
+
+    def __iter__(self):
+        value, size = hashlib.sha256(), 0
+        for piece in self.pieces():
+            value.update(piece)
+            size += len(piece)
+            yield piece
+        self.sha, self.size = value.hexdigest(), size
+
+    def matches(self, path):
+        """Whether the file at path holds exactly this. One that was found to, or was written with it,
+        is not read again while its size and time stay the same: a sync asks for every destination."""
+        state = file_state(os.stat(str(path)))
+        if state == self.verified:
+            return True
+        if self.sha is None:
+            with open(str(path), "rb") as stream:
+                same = all(stream.read(len(piece)) == piece for piece in self) and not stream.read(1)
+        else:
+            same = state[2] == self.size and file_sha(path) == self.sha
+        if same:
+            self.verified = state
+        return same
+
+
+def streamed(data):
+    return data if isinstance(data, Streamed) else Streamed(lambda: (data,))
+
+
 @dataclass(frozen=True)
 class SharedArtifact:
     source: Path
-    data: bytes
+    data: Streamed
 
 
 def atomic_share(source, path, data):
     """Link immutable content, falling back to an exclusively created copy."""
-    source, path = Path(source), Path(path)
+    source, path, data = Path(source), Path(path), streamed(data)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
-        if path.is_file() and path.read_bytes() == data:
+        if path.is_file() and data.matches(path):
             return
         raise SyncError("refusing to overwrite unfamiliar shared artifact: {}".format(path))
-    if source.read_bytes() != data:
+    if not data.matches(source):
         raise SyncError("shared artifact source changed: {}".format(source))
     try:
         os.link(source.resolve(), path)
@@ -158,14 +249,14 @@ def atomic_share(source, path, data):
         atomic_write(path, data)
 
 
-def exclusive_copy(path, data):
+def exclusive_copy(path, pieces):
     try:
         descriptor = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
     except FileExistsError:
         raise SyncError("destination appeared during commit: {}".format(path))
     try:
         with os.fdopen(descriptor, "wb") as stream:
-            stream.write(data)
+            stream.writelines(pieces)
             stream.flush()
             os.fsync(stream.fileno())
     except BaseException:
@@ -680,16 +771,16 @@ def atomic_write(path, data, expected=None, replace=False):
     """Unknown destinations are never replaced. expected is the owned baseline.
 
     A symlinked destination is written through, so the link and its target stay in place.
+    data: bytes, or Streamed. Returns its digest.
     """
-    path = Path(path)
+    path, data = Path(path), streamed(data)
     if path.is_symlink():
         path = Path(os.path.realpath(str(path)))
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
-        old = path.read_bytes()
-        if old == data:
-            return digest(data)
-        if not replace and (expected is None or digest(old) != expected):
+        if data.matches(path):
+            return data.sha
+        if not replace and (expected is None or file_sha(path) != expected):
             raise SyncError("refusing to overwrite unowned or continued file: {}".format(path))
     fd, temporary = tempfile.mkstemp(prefix=TEMPORARY_PREFIX, dir=str(path.parent))
     try:
@@ -698,14 +789,15 @@ def atomic_write(path, data, expected=None, replace=False):
         except OSError:
             pass
         with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
+            stream.writelines(data)
             stream.flush()
             os.fsync(stream.fileno())
+            written = file_state(os.fstat(stream.fileno()))
         if path.exists():
-            if not replace and (expected is None or digest(path.read_bytes()) != expected):
+            if not replace and (expected is None or file_sha(path) != expected):
                 # Identical artifacts can be reused, never adopted as writable ownership.
-                if path.read_bytes() == data:
-                    return digest(data)
+                if data.matches(path):
+                    return data.sha
                 raise SyncError("destination changed before commit: {}".format(path))
             os.replace(temporary, path)
         else:
@@ -725,8 +817,9 @@ def atomic_write(path, data, expected=None, replace=False):
                 else:
                     # No hard links here (FAT, exFAT, some FUSE and network mounts). An exclusively
                     # created copy still never replaces a file a concurrent harness created.
-                    exclusive_copy(path, data)
+                    exclusive_copy(path, file_pieces(temporary))
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-    return digest(data)
+    data.verified = written
+    return data.sha

@@ -308,7 +308,7 @@ class CompressedTwin(Workspace):
                 self.assertIsNone(twin(**case))
                 self.assertTrue(statements)
                 self.assertEqual([sql for sql in statements if "document" in sql], [])
-        self.assertEqual(twin()["events"], json.loads(json.dumps(session.document()))["events"])
+        self.assertEqual(twin()["events"], json.loads(json.dumps(session.to_dict()))["events"])
         self.assertIsNotNone(store.cached(session.key, str(compressed), [1000, 700] + inputs), "the parse moved to the compressed file")
 
 

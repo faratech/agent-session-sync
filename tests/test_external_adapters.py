@@ -38,7 +38,7 @@ class ExternalWorkspace(CliWorkspace):
         """An executable adapter whose sessions are identifiers, not files."""
         server, data = self.base / "server.py", self.base / "remote.json"
         server.write_text(SERVER, encoding="utf-8")
-        documents = {name: Session("remote", name, str(self.project), [Event("u", "user", "Task " + name, timestamp=at)]).document()
+        documents = {name: Session("remote", name, str(self.project), [Event("u", "user", "Task " + name, timestamp=at)]).to_dict()
                      for name, at in sessions.items()}
         data.write_text(json.dumps({"sessions": documents, "read_seconds": options.pop("read_seconds", 0)}), encoding="utf-8")
         self.requests = Path(str(data) + ".log")
