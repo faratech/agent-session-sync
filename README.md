@@ -46,7 +46,8 @@ installer lists them, changes nothing, and asks for `--state-dir PATH`. On
 Windows it cannot read the directory from a scheduled task; without hooks, pass
 `--state-dir` if you installed with one.
 `agent-session-sync update` also keeps the location of a managed install made
-with the installer's `--prefix PATH`.
+with the installer's `--prefix PATH`, unless a uv or pipx tool exists: that is
+upgraded instead (see above).
 Machines that only use the CLI get new code and no automation.
 Automation that runs from a git checkout of this repository is left alone (update
 it with `git pull`); `--managed` moves it to the managed install. v1's own
@@ -204,7 +205,9 @@ workspace comes from `history.jsonl`, `cache/conversation_metadata.json`, and
 `cache/last_conversations.json`, and hooks capture associations for new sessions.
 Conversations still without a workspace are skipped during automatic sync; use
 `workspace_map` or an explicit `--project` handoff for them. Conversations of
-Antigravity subagents are not synced as sessions of their own.
+Antigravity subagents are not sessions of their own: they are not listed or
+synced, and cannot be handed off by id. Hand off the conversation that started
+them instead.
 
 A Claude session that a program started with a prompt of its own, and in which nobody
 typed anything, is left out of automatic sync, of injected context and of the
