@@ -163,6 +163,31 @@ class ForksAndSideChats(Workspace):
             "id": fork_id, "history_base": {"thread_id": self.native_id}}}) + "\n", encoding="utf-8")
         self.assertTrue(self.used())
 
+    def test_a_compressed_fork_keeps_its_parent(self):
+        fork_id = "01a1de7d-cade-79fc-92c2-000000000003"
+        fork = self.rollout.with_name("rollout-2026-11-20T11-00-00-" + fork_id + ".jsonl.zst")
+        payload = (json.dumps({"type": "session_meta", "payload": {
+            "id": fork_id, "history_base": {"thread_id": self.native_id}}}) + "\n").encode("utf-8")
+        fork.write_bytes(b"fake-zst")
+        with mock.patch.object(cli, "_first_zstd_line", return_value=payload) as reader:
+            self.assertTrue(self.used())
+        reader.assert_called_once_with(fork)
+
+    def test_an_unreadable_compressed_rollout_keeps_every_parent(self):
+        fork_id = "01a1de7d-cade-79fc-92c2-000000000004"
+        fork = self.rollout.with_name("rollout-2026-11-20T11-00-00-" + fork_id + ".jsonl.zst")
+        fork.write_bytes(b"not valid zstd")
+        self.assertIsNone(cli.codex_references(self.home.resolve()))
+        self.assertTrue(self.used())
+
+    def test_an_unrelated_compressed_rollout_still_allows_delete(self):
+        other_id = "01a1de7d-cade-79fc-92c2-000000000005"
+        other = self.rollout.with_name("rollout-2026-11-20T11-00-00-" + other_id + ".jsonl.zst")
+        payload = (json.dumps({"type": "session_meta", "payload": {"id": other_id}}) + "\n").encode("utf-8")
+        other.write_bytes(b"fake-zst")
+        with mock.patch.object(cli, "_first_zstd_line", return_value=payload):
+            self.assertFalse(self.used())
+
 
 class TornRecoveryChargesRealWork(Workspace):
     def test_a_wide_cut_record_still_yields_its_glued_successor(self):
