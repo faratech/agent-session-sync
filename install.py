@@ -336,8 +336,10 @@ def flush(tree):
     loss they would all be empty, and Python runs an empty program without an error."""
     for path in list(tree.rglob("*")) + [tree]:
         directory = path.is_dir()
-        if directory and WINDOWS:
-            continue
+        if WINDOWS:
+            if directory:
+                continue
+            path.chmod(0o666)  # a copy of a read-only file is read-only too, and cannot be flushed
         descriptor = os.open(str(path), os.O_RDWR if WINDOWS else os.O_RDONLY)
         try:
             os.fsync(descriptor)

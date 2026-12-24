@@ -75,9 +75,10 @@ On Linux and macOS, `sync.log` says when an update was made or failed; on every 
 `agent-session-sync doctor` shows the version and the last error. To turn this off, set
 `"auto_update": false` in the configuration the automation uses, `automation-config.json`
 in the state directory. A version you chose with `--ref` stays until you install another
-one, as `agent-session-sync update` does; release 2.4.0 does not pass that choice on, so
-from there use the installer. Checkouts and uv or pipx tools never update themselves; run
-`agent-session-sync update` for those tools.
+one, as `agent-session-sync update` does. Two exceptions do not count as a choice: a full
+commit hash given to the installer, and `update --ref` typed in release 2.4.0, which does
+not pass it on; from there use the installer with a tag. Checkouts and uv or pipx tools
+never update themselves; run `agent-session-sync update` for those tools.
 
 ### What an installation adds
 
