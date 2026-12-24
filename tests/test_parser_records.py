@@ -3,6 +3,7 @@ user said, what the harness wrote, and what a tool returned."""
 import isolation  # noqa: F401  (first: keeps tests off the real state and config)
 import io
 import json
+import time
 import unittest
 from unittest import mock
 
@@ -179,8 +180,11 @@ class ClaudeRecords(RecordCase):
         # A command that printed nothing still has its result.
         silent = self.claude(shell[0], ("user", "<bash-stdout></bash-stdout><bash-stderr></bash-stderr>"))
         self.assertEqual([(e.kind, e.data) for e in silent.events][1:], [("tool_result", {"output": ""})])
+        failed = self.claude(shell[0], ("user", "<bash-stdout>1 failed</bash-stdout><bash-stderr></bash-stderr><bash-exit-code>2</bash-exit-code>"))
+        self.assertEqual([(e.kind, e.text) for e in failed.events][1:], [("tool_result", "1 failed\nExit code 2")])
         # A prompt that quotes such output or commands is the user's.
         for quoted in ("<bash-stderr>boom</bash-stderr>\nWhy does this fail?",
+                       "<bash-stdout>1 failed</bash-stdout> today, why was it <bash-stdout>0 failed</bash-stdout><bash-stderr></bash-stderr>",
                        "<bash-stdout>1 failed</bash-stdout><bash-stderr></bash-stderr>\n\nExplain this.",
                        "<bash-input>make</bash-input> works, why not <bash-input>make test</bash-input>"):
             self.assertEqual(self.events(self.claude(("user", quoted))), [("user", quoted)])
@@ -188,6 +192,19 @@ class ClaudeRecords(RecordCase):
         session = self.claude(("user", "Fix the slow test."), *self.tool_steps(20), *shell)
         self.assertEqual([e.text for e in session.events if e.kind == "user"], ["Fix the slow test."])
         self.assertIn("user: Fix the slow test.", self.context(session))
+
+
+    def test_a_long_prompt_that_starts_with_such_records_is_read_quickly(self):
+        output = "<bash-stdout>a</bash-stdout><bash-stderr></bash-stderr>"
+        skill = "<command-message>b</command-message>\n<command-name>/b</command-name>\n"
+        started = time.process_time()
+        for quoted in (output * 3000 + "Why?", output + "\n" * 100000 + "Why?", skill * 2000 + "Why?"):
+            self.assertEqual([e.kind for e in self.claude(("user", quoted)).events], ["user"])
+        self.assertLess(time.process_time() - started, 10)  # it took minutes
+
+    def test_a_skill_record_can_name_its_format(self):
+        record = "<command-message>pdf</command-message>\n<command-name>pdf</command-name>\n<skill-format>true</skill-format>"
+        self.assertEqual(self.events(self.claude(("user", record))), [("user", "pdf")])
 
 
 class AntigravityRecords(RecordCase):

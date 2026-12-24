@@ -43,11 +43,15 @@ def text(value):
     return ""
 
 
-SKILL_RECORD = re.compile(r"<command-message>.*?</command-message>\s*<command-name>.*?</command-name>\s*"
+# A part never runs past its own closing tag: a prompt that quotes several records would match, and slowly.
+SKILL_RECORD = re.compile(r"<command-message>(?:(?!</command-message>).)*</command-message>\s*"
+                          r"<command-name>(?:(?!</command-name>).)*</command-name>\s*(?:<skill-format>true</skill-format>\s*)?"
                           r"(?:<command-args>.*</command-args>\s*)?", re.S)
 # What "!" shell mode records, and nothing else: a prompt can quote it.
 SHELL_INPUT = re.compile(r"<bash-input>((?:(?!</bash-input>).)*)</bash-input>", re.S)
-SHELL_OUTPUT = re.compile(r"(?=<bash-)(?:<bash-stdout>.*?</bash-stdout>)?\s*(?:<bash-stderr>.*?</bash-stderr>)?\s*", re.S)
+SHELL_OUTPUT = re.compile(r"(?=<bash-)(?:<bash-stdout>((?:(?!</bash-stdout>).)*)</bash-stdout>\s*)?"
+                          r"(?:<bash-stderr>((?:(?!</bash-stderr>).)*)</bash-stderr>\s*)?"
+                          r"(?:<bash-exit-code>(\d+)</bash-exit-code>\s*)?", re.S)
 
 
 def slash_command(value):
@@ -603,13 +607,14 @@ class Claude(Adapter):
                     value = slash_command(value) or value
                 # A "!" shell command and its output are a tool step: as user turns they would
                 # pass for the latest request.
-                shell = SHELL_INPUT.fullmatch(value) if user else None
+                shell, result = (SHELL_INPUT.fullmatch(value), SHELL_OUTPUT.fullmatch(value)) if user else (None, None)
                 if shell:
                     shell_mode = True
                     self.add(session, record, "tool_call", name="Bash", data={"arguments": {"command": shell.group(1)}})
                     value = ""
-                elif user and SHELL_OUTPUT.fullmatch(value):
-                    output = "\n".join(part for part in re.split(r"</?bash-(?:stdout|stderr)>", value) if part)
+                elif result:
+                    failed = "Exit code " + result.group(3) if int(result.group(3) or 0) else ""
+                    output = "\n".join(part for part in (result.group(1), result.group(2), failed) if part)
                     self.add(session, record, "tool_result", output, name="Bash", data={"output": output})
                     value = ""
                 if value and not (user and (value in INTERRUPTED or value.startswith(
