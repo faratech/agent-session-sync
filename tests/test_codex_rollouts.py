@@ -352,6 +352,13 @@ class RolledBackTurns(CodexThreads):
 
     def test_a_prompt_that_is_only_an_image_counts_as_a_turn(self):
         shown = turn("", "A login form.")
+    def test_a_prompt_of_several_texts_is_kept(self):
+        first, second = {"type": "input_text", "text": "What is this?"}, {"type": "input_text", "text": "And why?"}
+        older = {"type": "user_message", "message": "What is this?And why?", "images": [], "local_images": ["/tmp/shot.png"]}
+        expected = [("user", "What is this?\nAnd why?"), ("attachment", "data:image/png;base64,AAA1")]
+        self.assertEqual(self.events([first] + image(1) + [second], None, older), expected)
+        self.assertEqual(self.events([first, second], None, dict(older, local_images=[])), expected[:1])
+
         shown[0]["payload"]["content"] = image(1)
         shown[1]["payload"]["item"]["content"] = [{"type": "local_image", "path": "/tmp/shot.png"}]
         self.assertEqual(self.events(*turn("One.", "1."), *shown, self.rolled_back(1)), ["One.", "1."])
@@ -366,3 +373,13 @@ class RolledBackTurns(CodexThreads):
 
 if __name__ == "__main__":
     unittest.main()
+        # The same for an image pasted into a client, and for one between two texts.
+        omitted = {"type": "input_text", "text": "image content omitted because it could not be processed"}
+        pasted = {"type": "image", "image_url": "data:image/svg+xml;base64,AAAA"}
+        self.assertEqual(self.events([omitted, typed], [pasted, said]), [("user", "What is this?")])
+        older = {"type": "user_message", "message": "What is this?", "images": [pasted["image_url"]]}
+        self.assertEqual(self.events([omitted, typed], None, older), [("user", "What is this?")])
+        label, end = image(1)[0], image(1)[2]
+        self.assertEqual(self.events([typed, label, omitted, end, {"type": "input_text", "text": "And why?"}],
+                                     [said, local, {"type": "text", "text": "And why?"}]), [("user", "What is this?\nAnd why?")])
+        self.assertEqual(self.events([typed, omitted], [{"type": "text", "text": "What is this?\nAnd why?"}, local]), [])

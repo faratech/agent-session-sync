@@ -194,6 +194,16 @@ def without_media_labels(content):
 
 
 class Codex(Adapter):
+def typed_among(content, prompt):
+    """Whether prompt is what a message's text blocks say once some of them (notes) are left out."""
+    for value in map(text, content if isinstance(content, list) else ()):
+        if value == prompt:
+            return True
+        if value and prompt.startswith(value + "\n"):
+            prompt = prompt[len(value) + 1:]
+    return False
+
+
     native_import = True
     format_name = "rollout JSONL (session_meta / response_item)"
 
@@ -360,17 +370,17 @@ class Codex(Adapter):
             session.provenance = {"legacy_import": True}
         if self.is_subagent(meta):
             return session
-        prompts = []  # (typed text, whether a local image or audio file was attached)
+        prompts = []  # (typed text, whether an image or audio clip was attached)
         for record in records:
             payload = (record.get("payload") or {}) if record.get("type") == "event_msg" else {}
             item = payload.get("item")
             if payload.get("type") == "user_message":
-                prompts.append((payload.get("message", ""), bool(payload.get("local_images") or payload.get("local_audio"))))
+                prompts.append((payload.get("message", ""), any(payload.get(k) for k in ("images", "audio", "local_images", "local_audio"))))
             elif payload.get("type") == "item_completed" and isinstance(item, dict) and item.get("type") == "UserMessage":
                 # Newer builds record typed prompts as completed UserMessage items instead.
                 parts = item.get("content")
                 prompts.append((text(parts), isinstance(parts, list) and any(
-                    isinstance(part, dict) and part.get("type") in ("local_image", "local_audio") for part in parts)))
+                    isinstance(part, dict) and part.get("type") in ("image", "audio", "local_image", "local_audio") for part in parts)))
         turns = []  # where each typed prompt's events start
         for record in records:
             payload = record.get("payload") or {}
@@ -385,15 +395,19 @@ class Codex(Adapter):
             kind = payload.get("type")
             if kind == "message":
                 role = payload.get("role")
-                value = text(without_media_labels(payload.get("content")) if role == "user" else payload.get("content"))
+                content = without_media_labels(payload.get("content")) if role == "user" else payload.get("content")
+                value = text(content)
                 if role == "user":
-                    # A local file Codex could not attach leaves a note about it beside the typed text.
-                    prompt = next((p for p in prompts if p[0] == value), None) or next(
-                        (p for p in prompts if p[1] and p[0] and (value.endswith("\n" + p[0]) or value.startswith(p[0] + "\n"))), None)
+                    # The older user_message records join the texts of one prompt without a line break.
+                    joined = "".join(map(text, content)) if isinstance(content, list) else value
+                    # A file Codex could not attach leaves a note about it before, between or after the typed text.
+                    prompt = next((p for p in prompts if p[0] in (value, joined)), None) or next(
+                        (p for p in prompts if p[1] and p[0] and (value.endswith("\n" + p[0]) or value.startswith(p[0] + "\n")
+                                                                  or typed_among(payload.get("content"), p[0]))), None)
                     if prompt is None:
                         continue
                     prompts.remove(prompt)
-                    value = prompt[0]
+                    value = value if prompt[0] == joined else prompt[0]
                     turns.append(len(session.events))
                 if role in ("user", "assistant"):
                     self.add(session, record, role, value)
