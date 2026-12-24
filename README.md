@@ -277,9 +277,10 @@ and continues with other sessions. The harness's original file stays in place.
 
 A transcript of 32 MB or more that changed in the last two minutes is still being
 written. Its full document isn't cached, because it would be stale within seconds.
-Such a session is also snapshotted at most once per `hot_handoff_minutes` (default
-30; `null` removes the limit), unless its own hook asked for the sync. This is
-because each snapshot of a long session writes a complete archive.
+Snapshots of a session that large are taken at most once per `hot_handoff_minutes`
+(default 30; `null` removes the limit), unless its own hook asked for the sync or it
+has been quiet for ten minutes. This is because each snapshot of a long session
+writes a complete archive.
 
 ### Archive format
 

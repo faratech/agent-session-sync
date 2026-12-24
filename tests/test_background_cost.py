@@ -1,0 +1,191 @@
+import isolation  # noqa: F401  (first: keeps tests off the real state and config)
+import contextlib
+import io
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from test_review_round import CliWorkspace
+from test_sync import IDS, Workspace
+from agent_session_sync import cli, discovery
+from agent_session_sync import engine as engine_module
+from agent_session_sync.model import Session
+from agent_session_sync.store import Store
+
+
+class LargeSourceInterval(Workspace):
+    """#208: a pause of a few minutes does not end the snapshot limit of a large session."""
+
+    def written(self, seconds_ago):
+        stamp = time.time() - seconds_ago
+        os.utime(self.paths["codex"], (stamp, stamp))
+
+    def grow(self, text):
+        self.append(self.paths["codex"], {"type": "response_item", "payload": {
+            "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}})
+
+    def synced(self, engine):
+        """Whether a scheduled sync read the transcript."""
+        adapter = self.adapters["codex"]
+        with mock.patch.object(adapter, "read", wraps=adapter.read) as read:
+            engine.sync(source="codex", days=None)
+        return bool(read.call_count)
+
+    def test_the_interval_holds_through_pauses_and_ends_once_the_session_is_quiet(self):
+        engine = self.engine()
+        with mock.patch.object(engine_module, "HOT_BYTES", 1):
+            self.assertTrue(self.synced(engine))
+            for pause in (1, engine_module.HOT_SECONDS + 1, engine_module.QUIET_SECONDS - 60):
+                with self.subTest(pause=pause):
+                    self.grow("Working, {}.".format(pause))
+                    self.written(pause)
+                    self.assertFalse(self.synced(engine))
+                    self.assertTrue(any(source == "codex" for source, _, _ in engine.deferred_sources))
+            self.written(engine_module.QUIET_SECONDS + 60)
+            self.assertTrue(self.synced(engine), "the finished session is handed off")
+            self.grow("Back at work.")
+            self.assertFalse(self.synced(engine), "that pass counts too")
+
+    def test_small_sessions_are_never_deferred(self):
+        engine = self.engine()
+        self.assertTrue(self.synced(engine))
+        self.grow("Working.")
+        self.assertTrue(self.synced(engine))
+
+
+class VersionProbes(CliWorkspace):
+    """#181: only the commands that show versions run `--version`."""
+
+    def run_main(self, *argv, path="/usr/bin", payload=None):
+        stdin = types.SimpleNamespace(read=lambda *a: json.dumps(payload or {}), isatty=lambda: False)
+        with mock.patch.dict(os.environ, {"PATH": path}), mock.patch("sys.stdin", stdin), \
+                mock.patch.object(discovery.subprocess, "run", side_effect=self.probe), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return cli.main(["--state-dir", str(self.state), "--config", str(self.config)] + list(argv))
+
+    def probe(self, command, **options):
+        self.probes.append(command)
+        return subprocess.CompletedProcess(command, 0, "fixture 1.0\n", "")
+
+    def test_hooks_and_syncs_under_changing_paths_probe_nothing(self):
+        self.probes = []
+        for path in ("/usr/bin", "/usr/local/bin:/usr/bin", "/usr/bin"):
+            self.run_main("sync", "--quiet", path=path)
+            self.run_main("list", path=path)
+        self.assertEqual(self.probes, [])
+        self.assertFalse((self.state / "discovery.json").exists())
+        self.run_main("doctor", "--json")
+        self.assertEqual({tuple(command[1:]) for command in self.probes}, {("--version",)})
+        count = len(self.probes)
+        self.run_main("doctor", "--json")
+        self.assertEqual(len(self.probes), count, "doctor reuses its probes")
+        self.run_main("sync", "--quiet", "--refresh")
+        self.assertGreater(len(self.probes), count)
+
+
+class IndexOpen(Workspace):
+    def test_opening_an_unchanged_index_writes_nothing(self):
+        """#182"""
+        Store(self.state).close()
+        index = self.state / "sessions.sqlite3"
+        before = index.read_bytes()
+        store = Store(self.state)
+        self.assertEqual(store.db.execute("PRAGMA user_version").fetchone()[0], 3)
+        store.close()
+        self.assertEqual(index.read_bytes(), before)  # the header counts every write transaction
+
+
+class Imports(unittest.TestCase):
+    def test_a_hook_does_not_import_the_package_scanner_or_an_http_stack(self):
+        """#185"""
+        code = ("import sys; before = set(sys.modules); import agent_session_sync.cli; "
+                "print(sorted({'importlib.metadata'} & (set(sys.modules) - before)))")
+        result = subprocess.run([sys.executable, "-c", code], cwd=str(Path(__file__).parents[1]), stdout=subprocess.PIPE,
+                                universal_newlines=True, check=True)
+        self.assertEqual(result.stdout.strip(), "[]")
+
+
+class OpenDecodesOneConversation(CliWorkspace):
+    """#186"""
+
+    def opened(self, destination="claude"):
+        decoded = []
+        original = Session.from_dict.__func__
+
+        def from_dict(cls, value):
+            decoded.append(value.get("native_id") if isinstance(value, dict) else None)
+            return original(cls, value)
+        with mock.patch.object(Session, "from_dict", classmethod(from_dict)):
+            status, output, errors = self.cli("open", destination, "--project", str(self.project), "--dry-run", "--json")
+        self.assertEqual(status, 0, errors)
+        return json.loads(output), decoded
+
+    def test_open_picks_the_newest_conversation_and_decodes_only_that_one(self):
+        self.cli("sync")
+        listed = json.loads(self.cli("list", "--project", str(self.project), "--json")[1])
+        newest = next(s for s in listed if s["harness"] != "claude")
+        item, decoded = self.opened()
+        self.assertTrue(item["source_key"].endswith(":" + newest["native_id"]))
+        conversations = {IDS[name] for name in ("codex", "claude", "muse", "copilot")}  # agy's workspace is unknown here
+        self.assertEqual(conversations & set(decoded), {newest["native_id"]})
+        with contextlib.closing(sqlite3.connect(str(self.state / "sessions.sqlite3"))) as index:
+            index.execute("DROP TRIGGER invalidate_sync_summary_on_update")
+            index.execute("UPDATE sessions SET document='{}' WHERE key=?", (item["source_key"],))
+            index.commit()
+        self.assertEqual(self.opened()[0]["source_key"], item["source_key"], "a damaged cache falls back to the transcript")
+
+
+class Logs(CliWorkspace):
+    """#187"""
+
+    def test_an_oversized_log_keeps_its_tail_in_place(self):
+        self.state.mkdir()
+        log, small = self.state / "sync.log", self.state / "memory-sync.log"
+        lines = ["line {:07d}\n".format(n) for n in range(cli.LOG_CAP // 13 + 100)]
+        log.write_text("".join(lines), encoding="utf-8")
+        small.write_text("short\n", encoding="utf-8")
+        with log.open("ab") as appending:  # as a running sync holds it
+            inode = log.stat().st_ino
+            cli.trim_logs(self.state)
+            self.assertEqual(log.stat().st_ino, inode)
+            self.assertLessEqual(log.stat().st_size, cli.LOG_TAIL)
+            appending.write(b"appended\n")
+        text = log.read_bytes().decode("utf-8").replace("\r\n", "\n")
+        self.assertRegex(text, r"\Aline \d{7}\n")
+        self.assertTrue(text.endswith(lines[-1].replace("\r\n", "\n") + "appended\n"))
+        self.assertEqual(small.read_text(encoding="utf-8"), "short\n")
+
+    def test_a_sync_trims_the_log_even_without_retention(self):
+        self.write_config({"retention_days": 0})
+        self.state.mkdir()
+        (self.state / "sync.log").write_bytes(b"x\n" * cli.LOG_CAP)
+        self.cli("sync", "--quiet")
+        self.assertLessEqual((self.state / "sync.log").stat().st_size, cli.LOG_TAIL)
+
+    def test_a_quiet_sync_reports_a_standing_error_once_a_day(self):
+        path = self.paths["codex"]
+        lines = path.read_text(encoding="utf-8").splitlines()
+        path.write_text("\n".join([lines[0], "not a record"] + lines[1:]) + "\n", encoding="utf-8")
+        status, _, errors = self.cli("sync", "--quiet")
+        self.assertEqual(status, 1)
+        self.assertIn(path.name, errors)
+        status, _, errors = self.cli("sync", "--quiet")
+        self.assertEqual((status, errors), (1, ""), "the exit status still tells")
+        self.assertIn(path.name, self.cli("sync")[2], "a sync the user runs always reports it")
+        self.paths["muse"].write_text("not a record\n{}\n", encoding="utf-8")
+        errors = self.cli("sync", "--quiet")[2]
+        self.assertIn(self.paths["muse"].name, errors, "a new error is reported at once")
+        self.assertNotIn(path.name, errors)
+        with mock.patch.object(cli.time, "time", return_value=time.time() + cli.REPORT_AGAIN_SECONDS + 1):
+            self.assertIn(path.name, self.cli("sync", "--quiet", "--days", "100000")[2])
+
+
+if __name__ == "__main__":
+    unittest.main()

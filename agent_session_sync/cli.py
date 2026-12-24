@@ -17,7 +17,7 @@ from .adapters import SessionRef, get_adapters
 from .blobs import archive_bytes, blob_dir, compact_archives, internalize, read_archive, write_blob
 from .automation import entry_command, setup, shell_command, settings_path
 from .discovery import discover, load_config, state_dir
-from .engine import Engine
+from .engine import Engine, SyncSummary
 from .io import SyncError, atomic_write, json_bytes, loads, normalized_workspace, write_output, digest, resolved_workspace
 from .model import Session, markdown, imported_snapshot
 from .prune import DEFAULT_RETENTION_DAYS, delete_codex_copies, due as prune_due, mark_pruned, native_from, prune, retention_from
@@ -850,6 +850,20 @@ def drain_after_release(args, adapters, config, directory):
     return status
 
 
+def newest_foreign(engine, project, destination):
+    """The project's newest conversation from another harness. It is chosen from the sync summaries,
+    so only that one is decoded; a summary that no longer matches falls back to a full scan."""
+    def pick(sessions):
+        return next((s for s in sessions if s.endpoint != destination), None)
+    session = pick(engine.scan(project=project, _summary_sources={}))
+    if not isinstance(session, SyncSummary):
+        return session
+    try:
+        return engine.load_sync_summary(session)
+    except SyncError:
+        return pick(engine.scan(project=project))
+
+
 def run_locked(args, adapters, config, directory, wait=0):
     pending_launch = None
     with single_flight(directory, args.dry_run, wait):
@@ -907,8 +921,7 @@ def run_locked(args, adapters, config, directory, wait=0):
                     session = engine.select(args.session, args.project)
                     item = engine.handoff(session, destination, mode=args.mode, budget=args.budget, note=args.note, explicit=True)
                 else:
-                    sessions = engine.scan(project=args.project)
-                    session = next((s for s in sessions if s.endpoint != destination), None)
+                    session = newest_foreign(engine, args.project, destination)
                     item = engine.handoff(session, destination, budget=args.budget, explicit=True) if session else {
                         "command": [adapters[destination].installation.executable or destination], "workspace": resolved_workspace(args.project)}
                 emit(item if args.json else ("Would prepare " if args.dry_run else "Prepared ") + destination + ":\n" + shell_command(item["command"]), args)

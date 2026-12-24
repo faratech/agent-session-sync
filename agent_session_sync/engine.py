@@ -29,7 +29,7 @@ def prefix_match(selector, key, native_id):
 
 
 # A transcript at least this large, written within HOT_SECONDS, is still being written:
-# its full document is not cached and its snapshots are rate-limited.
+# its full document is not cached.
 HOT_BYTES = 32 * 1024 * 1024
 HOT_SECONDS = 120
 # Snapshots of one that large are rate-limited until it has been quiet this long. A long tool
@@ -44,7 +44,7 @@ def large(stat):
 
 
 def hot(stat, now=None):
-    return bool(stat) and stat.st_size >= HOT_BYTES and (time.time() if now is None else now) - stat.st_mtime < HOT_SECONDS
+    return large(stat) and (time.time() if now is None else now) - stat.st_mtime < HOT_SECONDS
 
 
 def compressed_from(previous, path, stamp):
@@ -218,7 +218,7 @@ class Engine:
 
     def scan(self, project=None, harness=None, days=30, force=False, selector=None, defer=None, _summary_sources=None):
         """Sessions in scope, newest first. defer=(interval, fresh keys) leaves out large
-        sources still being written that sync handled within the interval (see sync);
+        sources still being written that sync handled within the interval (see throttled);
         they are listed in self.deferred_sources as (endpoint, workspace, updated).
         Automatic sync accepts summaries of unchanged sessions. _summary_sources
         records the path and stamp of full sessions eligible for a summary."""
@@ -843,14 +843,14 @@ class Engine:
         return False
 
     def throttled(self, key, stat, interval):
-        """For a large source still being written that sync handled within the interval,
-        the record of that pass: [handled at, workspace, conversation updated]; else None.
+        """For a large source that sync handled within the interval and that has not been quiet
+        since, the record of that pass: [handled at, workspace, conversation updated]; else None.
 
         Each new revision writes a complete archive and transcript, so such a session is
         handled at most once per interval; the session whose own hook asked for the sync is
         exempt (see sync's fresh). A single handoff (an injection) does not count.
         """
-        if not hot(stat):
+        if not large(stat) or time.time() - stat.st_mtime >= QUIET_SECONDS:
             return None
         row = self.store.db.execute("SELECT value FROM metadata WHERE key=?", ("considered:" + key,)).fetchone()
         try:
@@ -860,7 +860,7 @@ class Engine:
             return None
 
     def considered(self, session, stat):
-        """Remember that sync handled this large, still-written session (see throttled)."""
+        """Remember that sync handled this large session (see throttled)."""
         try:
             updated = instant(session.updated).timestamp() if session.updated else 0
         except (SyncError, ValueError, OverflowError):
@@ -947,13 +947,13 @@ class Engine:
             if not session.workspace:
                 self.errors.append("{}: workspace unknown; skipped automatic handoff".format(session.key))
                 continue
-            hot_stat = None
+            large_stat = None
             if interval and session.source_path and not summarized:
                 try:
                     stat = Path(session.source_path).stat()
                 except OSError:
                     stat = None
-                hot_stat = stat if hot(stat) else None
+                large_stat = stat if large(stat) else None
             try:
                 revision = session.revision if summarized else self.revision_of(session)
                 workspace_key = normalized_workspace(session.workspace)
@@ -999,9 +999,9 @@ class Engine:
                 except (OSError, SyncError, ValueError) as exc:
                     self.errors.append("{} -> {}: {}".format(session.key, target.endpoint, exc))
                     failed = True
-            if hot_stat is not None and not failed and not destination:
+            if large_stat is not None and not failed and not destination:
                 # Handled for every destination: not again (except by its own hook) until the interval passes.
-                self.considered(session, hot_stat)
+                self.considered(session, large_stat)
         if summaries:
             self.store.save_sync_summaries(summaries)
         return results
