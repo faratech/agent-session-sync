@@ -12,6 +12,8 @@ from .io import SyncError, appended_matches, read_records, digest, loads, worksp
 from .model import Event, Session, MARKER, identity, timestamp
 
 WORKSPACE_UNKNOWN = "workspace unknown; supply workspace_map or capture a hook notification"
+# Marks a Claude session a host program started and no user has prompted yet.
+HOST_STARTED = "started by a host program without a user prompt"
 # Bump when a built-in parser's output changes so cached parses are refreshed.
 PARSER_VERSION = 4
 
@@ -323,6 +325,7 @@ class Claude(Adapter):
                         kept.append(r)
                 records = kept
             records = with_side_records(records, every)
+        host_started = False
         for record in records:
             session.workspace = session.workspace or record.get("cwd", "")
             session.branch = session.branch or record.get("gitBranch", "")
@@ -348,6 +351,9 @@ class Claude(Adapter):
                 if command:
                     self.add(session, record, "user", command)
                 continue
+            if record.get("type") == "user" and not record.get("isSidechain"):
+                host_started = host_started or record.get("turnOrigin") == "host_synthetic" \
+                    or bool(record.get("isMeta")) and (record.get("origin") or {}).get("kind") == "unclassified"
             if record.get("type") not in ("user", "assistant") or record.get("isSidechain") or record.get("isMeta"):
                 continue
             if record["type"] == "user" and (record.get("origin") or {}).get("kind") == "task-notification":
@@ -398,6 +404,9 @@ class Claude(Adapter):
                 elif kind in ("image", "document"):
                     self.add(session, record, "attachment", kind, data=block)
             flush_text()
+        # An image alone is a prompt too, though it adds no user text.
+        if host_started and not any(e.kind in ("user", "attachment") for e in session.events):
+            session.issues.append(HOST_STARTED)
         if named:
             session.title = named[-1].strip()[:100]
             session.user_title = bool(renamed)  # transient: read() records it in provenance

@@ -106,7 +106,9 @@ regression test in `tests/test_issue_regressions.py` or `tests/test_parser_recor
   mode are a tool call and its result; `origin.kind ==
   "task-notification"` turns, `isApiErrorMessage` records and the `[Request
   interrupted by user]` markers are skipped; `custom-title`, then `ai-title`, names
-  the session.
+  the session. A session without any user prompt whose hidden prompt came from a
+  host program (`isMeta` with `origin.kind == "unclassified"`, or `turnOrigin ==
+  "host_synthetic"`) carries the `HOST_STARTED` issue.
 - Muse: an accepted intent links to its run by `intent_id`; `[Pasted Content N
   chars]` display text is replaced by the run's started prompt; `goal_run_binding`
   continuations and nudges are harness turns, and the `goal_control` objective is

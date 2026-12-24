@@ -5,7 +5,7 @@ import json
 import unittest
 
 from test_sync import IDS, Workspace
-from agent_session_sync.adapters import SessionRef
+from agent_session_sync.adapters import HOST_STARTED, SessionRef
 from agent_session_sync.render import compact
 
 
@@ -134,6 +134,31 @@ class ClaudeRecords(RecordCase):
         # Markup without a name is kept as it is rather than dropped.
         unnamed = "<command-message>fix-it</command-message>"
         self.assertEqual(self.events(self.claude(("user", unnamed))), [("user", unnamed)])
+
+    def test_a_session_only_a_host_program_prompted_is_marked(self):
+        # Issue #157
+        unclassified = {"isMeta": True, "origin": {"kind": "unclassified"}}
+        reply = ("assistant", "Reviewed.")
+        for extra in (dict(unclassified, turnOrigin="host_synthetic"), unclassified, {"isMeta": True, "turnOrigin": "host_synthetic"}):
+            with self.subTest(extra=extra):
+                session = self.claude(("user", "Review the diff.", extra), reply)
+                self.assertEqual(self.events(session), [("assistant", "Reviewed.")])
+                self.assertEqual(session.issues, [HOST_STARTED])
+        host = ("user", "Review the diff.", unclassified)
+        image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}}
+        for name, records in {
+            # Any prompt of the user's own, before or after the host's, makes it their conversation.
+            "typed after": (host, reply, ("user", "Now fix it.")),
+            "typed before": (("user", "Fix it."), reply, host, reply),
+            "typed mid-turn": (host, self.queued("Fix it too."), reply),
+            "image only": (host, reply, ("user", [image])),
+            # Other hidden records say nothing about who started the session.
+            "plain meta": (("user", "Caveat.", {"isMeta": True}), reply),
+            "other origin": (("user", "Hello.", {"isMeta": True, "origin": {"kind": "peer"}, "turnOrigin": "peer"}), reply),
+            "sidechain": (("assistant", "Hello."), host[:2] + (dict(unclassified, isSidechain=True),), reply),
+        }.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.claude(*records).issues, [])
 
     def test_shell_mode_records_are_tool_steps(self):
         # Issue #162: "!" commands and their output are not something the user said.
