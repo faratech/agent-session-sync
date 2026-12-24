@@ -5,10 +5,12 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 
 from .discovery import Installation
-from .io import SyncError, appended_matches, read_records, digest, loads, workspace_path, zstd_available
+from .io import (MAX_TRANSCRIPT_BYTES, SyncError, appended_matches, read_records, read_zstd, read_zstd_head, digest,
+                 loads, workspace_path, zstd_available, zstd_content_size)
 from .model import Event, Session, MARKER, identity, timestamp
 
 WORKSPACE_UNKNOWN = "workspace unknown; supply workspace_map or capture a hook notification"
@@ -86,8 +88,13 @@ class Adapter:
         workspace say yes; by default the file is read again."""
         return False
 
+    def load(self, ref):
+        """(records, issues, digest of the file) of one session, for an adapter that has to add
+        records kept outside its transcript."""
+        return read_records(ref.path)
+
     def read(self, ref):
-        records, issues, source_sha = read_records(ref.path)
+        records, issues, source_sha = self.load(ref)
         try:
             session = self.parse(records, ref)
         except (AttributeError, TypeError, RecursionError) as exc:
@@ -145,6 +152,19 @@ class Adapter:
                 "copilot": [exe, "--resume", session_id]}[self.installation.harness]
 
 
+# rollout-<time>-<thread id>.jsonl, where the thread id is also the rollout id. A thread reverted to an
+# earlier prompt continues in rollout-<time>-<thread id>_<rollout id>.jsonl. The time is missing from
+# a renamed copy, which is still matched by its last id.
+ROLLOUT_NAME = re.compile(r"(?:^rollout-(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d)-)?([a-f0-9-]{36})(?:_([a-f0-9-]{36}))?\.jsonl(?:\.zst)?$")
+# Session issue: a rollout this one continues is missing or could not be read. It can come back
+# (restored, unarchived, a zstd decoder installed) while the transcript itself stays unchanged, so a
+# parse with this issue must not be reused from the cache.
+INHERITED_UNAVAILABLE = "inherited history unavailable; earlier turns are missing"
+# Session issue: the history is known to be over the read limit. This does not change; it can be cached.
+INHERITED_TOO_LARGE = "inherited history exceeds the {:g} MiB read limit; earlier turns are missing".format(MAX_TRANSCRIPT_BYTES / (1 << 20))
+MAX_ANCESTORS = 256
+
+
 class Codex(Adapter):
     native_import = True
     format_name = "rollout JSONL (session_meta / response_item)"
@@ -164,21 +184,109 @@ class Codex(Adapter):
                 raise
             return super().read(SessionRef(ref.native_id, ref.path + ".zst"))
 
+    def rollouts(self, folder):
+        """(thread id, rollout id, time in the file name, path) of a folder's rollouts, plain files first."""
+        for pattern in ("**/rollout-*.jsonl", "**/rollout-*.jsonl.zst"):
+            for path in sorted((self.home / folder).glob(pattern)):
+                match = ROLLOUT_NAME.search(path.name)
+                if match:
+                    yield match.group(2), match.group(3) or match.group(2), match.group(1) or "", str(path)
+
     def discover(self):
-        plain = set()
-        for path in sorted((self.home / "sessions").glob("**/rollout-*.jsonl")):
-            match = re.search(r"([a-f0-9-]{36})\.jsonl$", path.name)
-            if match:
-                plain.add(match.group(1))
-                yield SessionRef(match.group(1), str(path))
+        rollouts, plain, newest = list(self.rollouts("sessions")), set(), {}
+        for thread, rollout, time, path in rollouts:
+            if not path.endswith(".zst"):
+                plain.add(rollout)
+            newest[thread] = max(newest.get(thread, ("", "")), (time, rollout))
         # Codex compresses cold rollouts and removes the plain file. Without a zstd decoder they are
         # skipped, as before compressed rollouts were read, instead of failing every sync.
-        if not zstd_available():
-            return
-        for path in sorted((self.home / "sessions").glob("**/rollout-*.jsonl.zst")):
-            match = re.search(r"([a-f0-9-]{36})\.jsonl\.zst$", path.name)
-            if match and match.group(1) not in plain:
-                yield SessionRef(match.group(1), str(path))
+        readable = zstd_available()
+        for thread, rollout, _, path in rollouts:
+            # A revert keeps the thread's old rollout, which the new one continues (see load). Only
+            # the newest is the thread, in the order Codex itself looks one up by file name.
+            if rollout == newest[thread][1] and (not path.endswith(".zst") or readable and rollout not in plain):
+                yield SessionRef(thread, path)
+
+    def load(self, ref):
+        """The rollout's records, preceded by those of the rollouts it continues.
+
+        A forked thread, or one reverted to an earlier prompt, starts a rollout that holds only
+        its own records. history_base in its session_meta names the rollout before it.
+        """
+        records, issues, source_sha = super().load(ref)
+        head = next((r for r in records if r.get("type") == "session_meta"), {})
+        meta = head.get("payload")
+        if not isinstance(meta, dict) or meta.get("history_base") is None or self.is_subagent(meta):
+            return records, issues, source_sha
+        rest = [r for r in records if r is not head]
+        name = ROLLOUT_NAME.search(Path(ref.path).name)
+        # Codex records the decoded size in a compressed rollout.
+        size = ref.path.endswith(".zst") and zstd_content_size(ref.path) or Path(ref.path).stat().st_size
+        inherited, provenance, missing = self.inherited(
+            meta["history_base"], (name.group(3) or name.group(2)) if name else meta.get("id"), MAX_TRANSCRIPT_BYTES - size)
+        if provenance and not head.get("agent_session_sync"):
+            # A fork or revert of an import is still that import, continued.
+            head = dict(head, agent_session_sync=provenance)
+        return [head] + inherited + rest, issues + missing, source_sha
+
+    def inherited(self, base, own, budget):
+        """(records, import provenance, issues) of the rollouts that rollout `own` continues, oldest first.
+
+        base names an earlier rollout by rollout id and the offset just after the last record taken
+        from it, in decoded bytes. That rollout can itself continue another one. Those that can
+        be read are kept: they directly precede this rollout's own turns.
+        """
+        segments, provenance, issues, paths, seen = [], None, [], {}, {own}
+        try:
+            for folder in ("sessions", "archived_sessions"):
+                for _, rollout, _, path in self.rollouts(folder):
+                    paths.setdefault(rollout, []).append(path[:-4] if path.endswith(".zst") else path)
+            while base is not None:
+                rollout, end = base["thread_id"], base["end_byte_offset"]
+                if rollout in seen or len(seen) > MAX_ANCESTORS or type(end) is not int or end <= 0:
+                    raise SyncError("invalid history_base")
+                if end > budget:
+                    issues.append(INHERITED_TOO_LARGE)
+                    break
+                seen.add(rollout)
+                budget -= end
+                records = self.read_prefix(paths.get(rollout, []), end, issues)
+                head = next(r for r in records if r.get("type") == "session_meta")
+                segments.append([r for r in records if r.get("type") != "session_meta"])
+                provenance = head.get("agent_session_sync") or provenance
+                base = head["payload"].get("history_base")
+        except (SyncError, OSError, KeyError, TypeError, AttributeError, StopIteration):
+            issues.append(INHERITED_UNAVAILABLE)
+        return [r for segment in reversed(segments) for r in segment], provenance, list(dict.fromkeys(issues))
+
+    @staticmethod
+    def read_prefix(paths, size, issues):
+        """The records in the first size decoded bytes of a rollout, from the first copy that has them."""
+        for path in (p for plain in paths for p in (plain, plain + ".zst")):
+            try:
+                with open(path, "rb") as stream:
+                    if not path.endswith(".zst"):
+                        raw = stream.read(size)
+                    else:
+                        raw = read_zstd_head(path, stream, size)
+                        if raw is None:
+                            raw = read_zstd(path, stream, MAX_TRANSCRIPT_BYTES)[:size]
+            except (OSError, SyncError):
+                continue
+            if len(raw) < size or not raw.endswith(b"\n"):
+                continue  # not the file this position was taken from
+            records = []
+            for line in BytesIO(raw):
+                try:
+                    record = loads(line)
+                except ValueError:
+                    record = None
+                if isinstance(record, dict):
+                    records.append(record)
+                elif line.strip():
+                    issues.append("damaged record in inherited history dropped")  # Codex skips it too
+            return records
+        raise SyncError("no readable copy")
 
     @staticmethod
     def is_subagent(meta):

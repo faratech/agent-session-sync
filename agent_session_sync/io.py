@@ -9,6 +9,7 @@ import tempfile
 import sys
 import ntpath
 from dataclasses import dataclass
+from io import BufferedReader
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -432,6 +433,26 @@ def read_zstd_command(path, stream, limit):
             detail = errors.read(4096).decode("utf-8", "replace").strip()
             raise SyncError("cannot decompress {}: {}".format(path, detail or "zstd exited with status " + str(status)))
     return data
+
+
+def read_zstd_head(path, stream, size, line=False):
+    """The first size decoded bytes of a zstd stream (line: of its first line), decoding little
+    beyond them. Fewer when the content is shorter; None when only the zstd command could decode it."""
+    try:
+        from compression import zstd
+        decoded, error = zstd.ZstdFile(stream), zstd.ZstdError
+    except ImportError:
+        try:
+            import zstandard
+        except ImportError:
+            return None
+        decoded = BufferedReader(zstandard.ZstdDecompressor().stream_reader(stream, read_across_frames=True))
+        error = zstandard.ZstdError
+    try:
+        with decoded:
+            return decoded.readline(size) if line else decoded.read(size)
+    except (error, EOFError, OSError) as exc:
+        raise SyncError("cannot decompress {}: {}".format(path, exc))
 
 
 def zstd_available():

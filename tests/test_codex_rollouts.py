@@ -1,0 +1,265 @@
+"""Codex threads kept in several rollout files (forks and reverts)."""
+import isolation  # noqa: F401  (first: keeps tests off the real state and config)
+import json
+import shutil
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from test_sync import IDS, Workspace
+from test_review_round2 import compress
+from agent_session_sync import adapters as adapters_module
+from agent_session_sync.adapters import INHERITED_TOO_LARGE, INHERITED_UNAVAILABLE, SessionRef
+from agent_session_sync.io import find_program
+
+THREAD, REVERTED, FORK, SECOND = ("20000000-0000-7000-8000-00000000000" + digit for digit in "1234")
+
+
+def turn(prompt, reply, second=0):
+    """One turn as Codex 0.179 records it in a paginated rollout."""
+    stamp = "2026-10-15T11:%02d:%02dZ" % divmod(second, 60)
+    return [{"timestamp": stamp, "type": "response_item", "payload": {
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt}]}},
+            {"timestamp": stamp, "type": "event_msg", "payload": {"type": "item_completed", "item": {
+                "type": "UserMessage", "content": [{"type": "text", "text": prompt}]}}},
+            {"timestamp": stamp, "type": "response_item", "payload": {
+                "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": reply}]}}]
+
+
+def position(path, before=None):
+    """The history_base of a rollout continuing the one at path, up to the record holding `before`."""
+    raw = Path(path).read_bytes()
+    end = len(raw) if before is None else raw.rindex(b"\n", 0, raw.index(before.encode("utf-8"))) + 1
+    return {"thread_id": Path(path).name[-42:-6], "end_ordinal_exclusive": raw[:end].count(b"\n"), "end_byte_offset": end}
+
+
+class CodexThreads(Workspace):
+    def setUp(self):
+        super().setUp()
+        self.codex = self.adapters["codex"]
+        self.paths["codex"].unlink()  # only the threads each test writes
+
+    def rollout(self, thread, *turns, rollout=None, base=None, hour=11, folder="sessions/2026/10/15", **meta):
+        name = "rollout-2026-10-15T%02d-00-00-%s%s.jsonl" % (hour, thread, "_" + rollout if rollout else "")
+        path = self.codex.home / folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = dict({"id": thread, "cwd": str(self.project), "history_mode": "paginated"}, **meta)
+        if base:
+            payload["history_base"] = base
+        records = [{"timestamp": "2026-10-15T11:00:00Z", "type": "session_meta", "payload": payload}]
+        for index, (prompt, reply) in enumerate(turns):
+            records += turn(prompt, reply, hour * 60 + index)
+        path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+        return path
+
+    def texts(self, path, thread=FORK):
+        session = self.codex.read(SessionRef(thread, str(path)))
+        return [e.text for e in session.events], session.issues
+
+
+class InheritedHistory(CodexThreads):
+    PARENT = (("Build the parser.", "Built."), ("Now drop the table.", "Dropped."))
+
+    def test_a_fork_holds_the_history_before_it_and_not_the_turns_after_that(self):
+        parent = self.rollout(THREAD, *self.PARENT)
+        fork = self.rollout(FORK, ("Add tests.", "Added."), base=position(parent, "Now drop"), hour=12)
+        texts, issues = self.texts(fork)
+        self.assertEqual((texts, issues), (["Build the parser.", "Built.", "Add tests.", "Added."], []))
+        session = self.codex.read(SessionRef(FORK, str(fork)))
+        self.assertEqual((session.native_id, session.title, session.workspace), (FORK, "Build the parser.", str(self.project)))
+        self.assertEqual(session.source_sha, adapters_module.digest(fork.read_bytes()))
+        self.assertEqual(session.source_path, str(fork))
+
+    def test_a_fork_of_a_fork_holds_the_whole_chain(self):
+        parent = self.rollout(THREAD, *self.PARENT)
+        fork = self.rollout(FORK, ("Add tests.", "Added."), ("Abandoned.", "Yes."), base=position(parent, "Now drop"), hour=12)
+        second = self.rollout(SECOND, ("Write docs.", "Written."), base=position(fork, "Abandoned"), hour=13)
+        self.assertEqual(self.texts(second, SECOND), (["Build the parser.", "Built.", "Add tests.", "Added.",
+                                                       "Write docs.", "Written."], []))
+
+    def test_archived_and_compressed_parents_are_read(self):
+        for name, folder, packed in (("archived", "archived_sessions", False), ("compressed", "sessions/2026/10/14", True),
+                                     ("both", "archived_sessions", True)):
+            with self.subTest(name):
+                parent = self.rollout(THREAD, *self.PARENT, folder=folder)
+                fork = self.rollout(FORK, ("Add tests.", "Added."), base=position(parent, "Now drop"), hour=12)
+                if packed:
+                    parent = compress(parent)
+                self.assertEqual(self.texts(fork), (["Build the parser.", "Built.", "Add tests.", "Added."], []))
+                parent.unlink()
+
+    def test_a_compressed_parent_is_read_with_only_the_zstd_command(self):
+        if find_program("zstd") is None:
+            self.skipTest("no zstd command")
+        parent = self.rollout(THREAD, *self.PARENT)
+        fork = self.rollout(FORK, ("Add tests.", "Added."), base=position(parent, "Now drop"), hour=12)
+        compress(parent)
+        with mock.patch.dict(sys.modules, {"compression": None, "compression.zstd": None, "zstandard": None}):
+            self.assertEqual(self.texts(fork), (["Build the parser.", "Built.", "Add tests.", "Added."], []))
+
+    def test_a_compressed_fork_is_read_with_its_history(self):
+        parent = self.rollout(THREAD, *self.PARENT)
+        fork = compress(self.rollout(FORK, ("Add tests.", "Added."), base=position(parent, "Now drop"), hour=12))
+        self.assertEqual(self.texts(fork), (["Build the parser.", "Built.", "Add tests.", "Added."], []))
+
+    def test_a_missing_parent_keeps_the_threads_own_turns_with_an_issue(self):
+        parent = self.rollout(THREAD, *self.PARENT)
+        fork = self.rollout(FORK, ("Add tests.", "Added."), ("More.", "Done."), base=position(parent, "Now drop"), hour=12)
+        second = self.rollout(SECOND, ("Write docs.", "Written."), base=position(fork, "More"), hour=13)
+        away = self.base / parent.name
+        parent.rename(away)
+        self.assertEqual(self.texts(fork), (["Add tests.", "Added.", "More.", "Done."], [INHERITED_UNAVAILABLE]))
+        # The part of the chain that is still there directly precedes the thread's own turns.
+        self.assertEqual(self.texts(second, SECOND), (["Add tests.", "Added.", "Write docs.", "Written."], [INHERITED_UNAVAILABLE]))
+        away.rename(parent)
+        self.assertEqual(self.texts(second, SECOND)[1], [])
+
+    def test_a_position_that_does_not_fit_the_parent_is_not_used(self):
+        parent = self.rollout(THREAD, *self.PARENT)
+        end = position(parent, "Now drop")["end_byte_offset"]
+        for bad in ({"end_byte_offset": end - 5}, {"end_byte_offset": parent.stat().st_size + 1}, {"end_byte_offset": 0},
+                    {"end_byte_offset": str(end)}, {"thread_id": None}, {"thread_id": ["x"]}):
+            with self.subTest(bad):
+                fork = self.rollout(FORK, ("Add tests.", "Added."), base=dict(position(parent), **bad), hour=12)
+                self.assertEqual(self.texts(fork), (["Add tests.", "Added."], [INHERITED_UNAVAILABLE]))
+        fork = self.rollout(FORK, ("Add tests.", "Added."), base="elsewhere", hour=12)
+        self.assertEqual(self.texts(fork), (["Add tests.", "Added."], [INHERITED_UNAVAILABLE]))
+
+    def test_a_cycle_or_an_endless_chain_ends(self):
+        first = self.rollout(THREAD, ("One.", "1."), base={"thread_id": FORK, "end_byte_offset": 9})
+        fork = self.rollout(FORK, ("Two.", "2."), base=position(first), hour=12)
+        self.assertEqual(self.texts(fork), (["One.", "1.", "Two.", "2."], [INHERITED_UNAVAILABLE]))
+        parent = self.rollout(THREAD, *self.PARENT)
+        fork = self.rollout(FORK, ("Two.", "2."), base=position(parent), hour=12)
+        second = self.rollout(SECOND, ("Three.", "3."), base=position(fork), hour=13)
+        with mock.patch.object(adapters_module, "MAX_ANCESTORS", 1):
+            self.assertEqual(self.texts(second, SECOND), (["Two.", "2.", "Three.", "3."], [INHERITED_UNAVAILABLE]))
+
+    def test_the_whole_chain_shares_one_read_limit(self):
+        parent = self.rollout(THREAD, *self.PARENT)
+        fork = self.rollout(FORK, ("Two.", "2."), base=position(parent), hour=12)
+        second = self.rollout(SECOND, ("Three.", "3."), base=position(fork), hour=13)
+        total = sum(path.stat().st_size for path in (parent, fork, second))
+        with mock.patch.object(adapters_module, "MAX_TRANSCRIPT_BYTES", total):
+            self.assertEqual(self.texts(second, SECOND)[1], [])
+        with mock.patch.object(adapters_module, "MAX_TRANSCRIPT_BYTES", total - 1):
+            self.assertEqual(self.texts(second, SECOND), (["Two.", "2.", "Three.", "3."], [INHERITED_TOO_LARGE]))
+
+    def test_a_damaged_inherited_record_is_dropped_with_an_issue(self):
+        parent = self.rollout(THREAD, *self.PARENT)
+        parent.write_bytes(parent.read_bytes().replace(b"\n", b'\n\n{"torn\n', 1))
+        fork = self.rollout(FORK, ("Add tests.", "Added."), base=position(parent, "Now drop"), hour=12)
+        texts, issues = self.texts(fork)
+        self.assertEqual(texts, ["Build the parser.", "Built.", "Add tests.", "Added."])
+        self.assertEqual(issues, ["damaged record in inherited history dropped"])
+
+
+class RevertedThreads(CodexThreads):
+    def reverted(self):
+        first = self.rollout(THREAD, ("Build the parser.", "Built."), ("Now drop the table.", "Dropped."))
+        second = self.rollout(THREAD, ("Now keep the table.", "Kept."), rollout=REVERTED,
+                              base=position(first, "Now drop"), hour=12)
+        return first, second
+
+    def test_a_reverted_thread_is_one_session_handed_off_once(self):
+        _, second = self.reverted()
+        self.assertEqual(list(self.codex.discover()), [SessionRef(THREAD, str(second))])
+        engine = self.engine()
+        with mock.patch.object(engine.store, "save_transfer", wraps=engine.store.save_transfer) as saved:
+            self.assertEqual(len(engine.sync(source="codex", destination="claude", days=None)), 1)
+            written = saved.call_count
+            self.assertEqual(engine.sync(source="codex", destination="claude", days=None), [])
+            self.assertEqual(saved.call_count, written)  # nothing for the ledger to change
+        self.assertEqual(engine.errors, [])
+        session, = engine.scan(harness="codex", days=None)
+        self.assertEqual((session.native_id, session.issues), (THREAD, []))
+        self.assertEqual([e.text for e in session.events], ["Build the parser.", "Built.", "Now keep the table.", "Kept."])
+
+    def test_the_newest_rollout_wins_whichever_is_compressed(self):
+        first, second = self.reverted()
+        compressed = compress(second)
+        self.assertEqual(list(self.codex.discover()), [SessionRef(THREAD, str(compressed))])
+        compress(first)
+        self.assertEqual(list(self.codex.discover()), [SessionRef(THREAD, str(compressed))])
+        first, second = self.reverted()  # beside their compressed copies, as while Codex appends
+        self.assertEqual(list(self.codex.discover()), [SessionRef(THREAD, str(second))])
+
+    def test_an_abandoned_rollout_does_not_stand_in_for_an_unreadable_newer_one(self):
+        first, second = self.reverted()
+        compress(second)
+        with mock.patch.object(adapters_module, "zstd_available", return_value=False):
+            self.assertEqual(list(self.codex.discover()), [])
+
+    def test_reverts_within_one_second_are_ordered_by_rollout_id(self):
+        first, second = self.reverted()
+        later = self.rollout(THREAD, ("Again.", "Yes."), rollout=SECOND, base=position(first, "Now drop"), hour=12)
+        self.assertGreater(SECOND, REVERTED)
+        self.assertEqual(list(self.codex.discover()), [SessionRef(THREAD, str(later))])
+
+    def test_copies_of_one_rollout_are_still_reported(self):
+        _, second = self.reverted()
+        copy = second.with_name("rollout-copy-" + second.name[-79:])  # <thread>_<rollout>.jsonl, no time
+        copy.write_bytes(second.read_bytes())
+        self.assertEqual({ref.path for ref in self.codex.discover()}, {str(second), str(copy)})
+        session, = self.engine().scan(harness="codex", days=None)
+        self.assertIn("also stored at", session.issues[0])
+
+
+class ForkedImports(CodexThreads):
+    """An import continued in a fork, or after a revert, is still linked to its source conversation."""
+
+    def setUp(self):
+        super().setUp()
+        self.item = self.engine().handoff(self.read("muse"), "codex")
+        self.target = Path(self.item["target"])
+
+    def continued(self, thread, **kwargs):
+        with self.target.open("a", encoding="utf-8") as stream:
+            stream.writelines(json.dumps(r) + "\n" for r in turn("Abandoned.", "Yes.", 700))
+        return self.rollout(thread, ("Ship it.", "Shipped."), base=position(self.target, "Abandoned"), hour=12, **kwargs)
+
+    def lineage(self, path, thread):
+        engine = self.engine()
+        return engine.lineage(self.codex.read(SessionRef(thread, str(path))))
+
+    def test_a_fork_or_a_revert_links_to_the_source(self):
+        source = self.read("muse")
+        for thread, kwargs in ((FORK, {}), (self.item["native_id"], {"rollout": REVERTED})):
+            with self.subTest(thread):
+                path = self.continued(thread, **kwargs)
+                session = self.lineage(path, thread)
+                self.assertEqual(session.parent, "{}@{}".format(source.key, self.item["source_revision"]))
+                self.assertEqual([e.text for e in session.events], [e.text for e in source.events] + ["Ship it.", "Shipped."])
+                self.assertEqual((session.title, session.issues), (source.title, []))
+                path.unlink()
+
+    def test_a_fork_keeps_the_provenance_written_in_the_import(self):
+        written = json.loads(self.target.read_text(encoding="utf-8").splitlines()[0])["agent_session_sync"]
+        path = self.continued(FORK)
+        self.assertEqual(self.codex.read(SessionRef(FORK, str(path))).provenance, written)
+        # So it is recognized without the prepared context, which prune removes.
+        shutil.rmtree(str(Path(self.item["context"]).parent))
+        self.assertTrue(self.lineage(path, FORK).parent.startswith(self.item["source_key"] + "@"))
+
+    def test_the_inherited_import_is_checked_against_what_was_written(self):
+        raw = self.target.read_bytes()
+        self.target.write_bytes(raw.replace(b"Ready to continue", b"Ready to proceed!"))
+        session = self.lineage(self.continued(FORK), FORK)
+        self.assertEqual(session.issues, ["imported prefix changed; preserving complete branch snapshot"])
+        self.assertEqual(session.parent, self.item["source_key"])
+
+    def test_a_fork_without_turns_of_its_own_is_only_the_import(self):
+        fork = self.rollout(FORK, base=position(self.target), hour=12)
+        self.assertEqual(len(self.codex.read(SessionRef(FORK, str(fork))).events), 2)
+        self.assertIsNone(self.lineage(fork, FORK))
+
+    def test_a_scan_lists_the_continued_import_once(self):
+        path = self.continued(self.item["native_id"], rollout=REVERTED)
+        session, = self.engine().scan(harness="codex", days=None)
+        self.assertEqual((session.source_path, session.native_id), (str(path), self.item["native_id"]))
+        self.assertTrue(session.parent.startswith(self.item["source_key"] + "@"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -404,6 +404,11 @@ A compressed import counts as present, so it is never written again. Earlier
 releases did write some back beside the compressed copy. Prune removes such a plain
 copy while it still holds exactly what sync wrote; the compressed file always stays.
 
+A Codex thread that was forked, or whose earlier prompt was edited, continues an older
+rollout instead of copying it. Such a thread is read together with the rollouts it
+continues, up to the point it left them, within one 256 MiB limit. If one of them is
+missing or does not fit, the newer turns are handed off with an issue saying so.
+
 Sync and the start hook's injection stop writing new handoffs when the state
 directory's disk has less than `min_free_gb` free (default 5; `0` turns the check
 off). They report a "low disk space" error instead of filling the disk. An injection

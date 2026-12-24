@@ -91,7 +91,14 @@ parent-chain selection. Record shapes handled beyond those families, each with a
 regression test in `tests/test_issue_regressions.py` or `tests/test_parser_records.py`:
 
 - Codex: prompts from `event_msg` `user_message` or `item_completed` `UserMessage`
-  items; empty rollouts are not sessions yet.
+  items; empty rollouts are not sessions yet. A forked thread, or one reverted to an
+  earlier prompt, writes a rollout with only its own records: `history_base` in its
+  `session_meta` names the rollout it continues (by rollout id, the last id in a file
+  name) and the offset, in decoded bytes, where the inherited part ends. Those records are
+  read first, along the whole chain, from `sessions/` or `archived_sessions/`. Without them
+  the session keeps its own turns and an issue starting with `inherited history`. A
+  reverted thread keeps its id and its older rollouts
+  (`rollout-<time>-<thread>_<rollout>.jsonl` is the next one); only the newest is a session.
 - Claude Code: `compact_boundary` records are crossed through `logicalParentUuid`,
   or the last conversation record before the boundary, and bridged
   `isCompactSummary` records are dropped; parallel tool calls and results and
