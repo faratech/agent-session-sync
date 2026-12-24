@@ -215,10 +215,11 @@ def references_from_file(path, chunk=65536):
     return references({"archive_version": ARCHIVE_VERSION, "blobs": entries})
 
 
-def internalize(document, archive):
+def internalize(document, archive, blobs=None):
     """Restore a parsed archive document of version 2 or 3 to the version 1 session it was written from.
 
-    The document is changed in place. Version 1 documents are returned unchanged.
+    The document is changed in place. Version 1 documents are returned unchanged. blobs are those
+    archive_bytes gave for the same session: their files need not be there.
     """
     if not isinstance(document, dict) or "archive_version" not in document:
         return document
@@ -228,7 +229,8 @@ def internalize(document, archive):
     entries = document.pop("blobs", None)
     if not isinstance(entries, list):
         raise SyncError("archive blob list is invalid: {}".format(archive))
-    base, cache = Path(archive).parent, {}
+    base = Path(archive).parent
+    cache = {"../{}/{}".format(BLOB_DIR, name): blob.source[blob.start:] for name, blob in (blobs or {}).items()}
     for entry in entries:
         if not isinstance(entry, dict):
             raise SyncError("archive blob entry is invalid: {}".format(archive))
@@ -266,9 +268,9 @@ def internalize(document, archive):
     return document
 
 
-def read_archive(path):
-    """The version 1 session document stored in an archive file of any version."""
-    return internalize(loads(Path(path).read_bytes()), path)
+def read_archive(path, blobs=None):
+    """The version 1 session document stored in an archive file of any version (blobs: see internalize)."""
+    return internalize(loads(Path(path).read_bytes()), path, blobs)
 
 
 def version_of(data):

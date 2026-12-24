@@ -289,6 +289,27 @@ class OtherVersionTests(FormatWorkspace):
         imported = [s for s in self.engine().scan(days=None) if s.provenance.get("portable_import")]
         self.assertEqual([s.events for s in imported], [session.events])
 
+    def test_a_lost_image_of_a_version_2_archive_is_written_again(self):
+        """The session being handed off has the image, so its archive must not block every handoff of it."""
+        first, second = png("in version 2"), png("in version 3 only")
+        session = self.result([{"type": "input_image", "image_url": data_url(first)},
+                               {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                                            "data": base64.b64encode(second).decode("ascii")}}], name="claude")
+        archive, data = self.older_archive(session)
+        name, = self.blobs()
+        blob = self.state / "archives" / "blobs" / name
+        for damage in (blob.unlink, lambda: blob.write_bytes(first[:100])):
+            damage()
+            with self.assertRaisesRegex(SyncError, "archive blob (missing|is corrupt)"):
+                read_archive(archive)
+            engine = self.engine()
+            engine.store.db.execute("DELETE FROM transfers")
+            self.assertEqual((len(engine.sync(source="claude", days=None)), engine.errors), (4, []))
+            self.assertEqual(blob.read_bytes(), first)
+            self.assertEqual(self.blobs(), [name], "only the images this archive names")
+            self.assertEqual(archive.read_bytes(), data)
+            self.assertEqual(read_archive(archive), session.to_dict())
+
     def test_a_continuation_is_rebuilt_from_a_version_3_parent(self):
         engine = self.engine()
         session = self.result(OUTPUT)

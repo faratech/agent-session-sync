@@ -386,10 +386,11 @@ Sync applies it before it leaves a text out, and stores the text (as it does one
 An archive with nothing to move or leave out is written exactly as version 1.
 Archives of version 1 and of version 2 (releases 2.2.0 to 2.4.0: `data:image/` strings
 only) still load, and one that exists for a revision is kept as it is. A missing or
-changed blob is an error, and so is a version that a release does not know: it refuses
-such an archive and never overwrites it. `import` accepts every version and resolves
-blobs beside the file given. `export` always writes the version 1 session, which older
-releases can import. The `.md` transcripts are the same in all versions.
+changed blob is an error when an archive is read; the next handoff of the same revision
+writes a missing one again. A release refuses an archive of a version it does not know
+and never overwrites it. `import` accepts every version and resolves blobs beside the
+file given. `export` always writes the version 1 session, which older releases can
+import. The `.md` transcripts are the same in all versions.
 
 ### Retention
 

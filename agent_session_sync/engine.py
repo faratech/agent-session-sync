@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 from .adapters import (Antigravity, BUILTINS, Codex, CommandAdapter, HOST_STARTED, PARSER_VERSION, SessionRef,
                        WORKSPACE_UNKNOWN, choose_title)
-from .blobs import Blob, archive_bytes, blob_dir, read_archive, write_blob
+from .blobs import Blob, archive_bytes, blob_dir, read_archive, references_from_file, write_blob
 from .io import (SharedArtifact, Streamed, SyncError, atomic_share, atomic_write, digest, file_pieces, file_sha, json_bytes, loads,
                  native_places, normalized_workspace, resolved_workspace, utf8_pieces, zstd_available)
 from .model import MARKER, Session, Event, identity, instant, markdown_parts
@@ -833,13 +833,15 @@ class Engine:
             data, blobs = archive_bytes(session)
             if archive.is_file() and not data.matches(archive):
                 # An archive in another format (or an earlier writer's) is kept when it holds this revision.
+                # The session has its images, so apply() writes again those whose files are lost or cut short.
                 try:
-                    stored = Session.from_dict(read_archive(archive)).revision
+                    stored = Session.from_dict(read_archive(archive, blobs)).revision
+                    named = references_from_file(archive)
                 except ValueError as exc:
                     raise SyncError("corrupt archive {}: {}".format(archive, exc))
                 if stored != revision:
                     raise SyncError("archive identity mismatch: " + str(archive))
-                data, blobs = Streamed(lambda: file_pieces(archive)), {}
+                data, blobs = Streamed(lambda: file_pieces(archive)), {name: blob for name, blob in blobs.items() if name in named}
             serialization["archive"] = data
             serialization["blobs"] = {str(blob_dir(archive) / name): blob for name, blob in blobs.items()}
         if "markdown" not in serialization:
