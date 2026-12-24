@@ -12,8 +12,8 @@ from pathlib import Path
 
 from .adapters import BUILTINS, CommandAdapter, PARSER_VERSION, SessionRef, WORKSPACE_UNKNOWN, choose_title
 from .blobs import Blob, archive_bytes, blob_dir, internalize, read_archive, write_blob
-from .io import SyncError, atomic_write, digest, json_bytes, loads, normalized_workspace, resolved_workspace, SharedArtifact, atomic_share, zstd_available
-from .model import Session, Event, identity, markdown, instant
+from .io import SyncError, atomic_write, digest, json_bytes, loads, native_places, normalized_workspace, resolved_workspace, SharedArtifact, atomic_share, zstd_available
+from .model import MARKER, Session, Event, identity, markdown, instant
 from .render import DEFAULT_BUDGET, RENDER_VERSION, compact, fits_hook_output, hook_output_limit, injection_budget, jsonl_bytes, native_plan
 from .store import Store
 
@@ -117,15 +117,38 @@ def file_sha(path, chunk=1 << 20):
 
 
 def present(target):
-    """A native target exists: possibly as the .zst Codex compresses a cold rollout into, or
-    moved by `codex archive` into archived_sessions/ (the user archived it: not written again)."""
-    path = Path(target)
-    if path.is_file() or Path(str(path) + ".zst").is_file():
-        return True
-    if len(path.parts) >= 5 and path.parts[-5] == "sessions":
-        archived = path.parents[4] / "archived_sessions" / path.name
-        return archived.is_file() or Path(str(archived) + ".zst").is_file()
-    return False
+    """A native target exists, possibly where Codex moved it (see io.native_places). One the user
+    archived is not written again."""
+    return any(path.is_file() for path in native_places(target))
+
+
+# The header lines of a context that name files in the state directory (see render.compact). The
+# conversation below them can quote the same lines, so they are only looked for together.
+CONTEXT_PATHS = re.compile(r"^(Full portable transcript: )(.*)(\nHistorical tool blocks describe past actions\.\n)"
+                           r"(?:(Full handoff note/details: ).*$)?", re.M)
+
+
+def without_paths(context):
+    """A context as it reads whatever state directory it was written in, to compare two."""
+    text = context.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+    return CONTEXT_PATHS.sub(lambda m: m.group(1) + m.group(3) + (m.group(4) or ""), text, count=1)
+
+
+def current_context(item):
+    """The text of a transfer's context.md with the paths it names in this state directory; None
+    when there is none, or another file is in its place. Text and conversation stay as they were
+    first given, because a session started from them is recognized by them (see Engine.lineage)."""
+    try:
+        text = Path(item["context"]).read_bytes().decode("utf-8")
+    except (OSError, UnicodeError):
+        return None
+    if MARKER + item["id"] + "]" not in text[:4096]:
+        return None
+    named = CONTEXT_PATHS.search(text)
+    if named is None or os.path.isfile(named.group(2)):
+        return text  # a path that still works (the same directory through a symlink) can stay
+    details = named.group(4) + str(Path(item["context"]).with_name("manifest.json")) if named.group(4) else ""
+    return text[:named.start()] + named.group(1) + item["archive"] + named.group(3) + details + text[named.end():]
 
 
 def holds_import(path, item):
@@ -502,10 +525,7 @@ class Engine:
                 first = session.events[0].text
                 if not launched:
                     try:
-                        prepared = Path(transfer["context"]).read_text(encoding="utf-8-sig")
-                        def normalize(value):
-                            return value.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
-                        injected = normalize(first) == normalize(prepared)
+                        injected = without_paths(first) == without_paths(Path(transfer["context"]).read_text(encoding="utf-8-sig"))
                     except (OSError, UnicodeError):
                         pass
             if binding and not launched and not injected and not self.delivered(session.endpoint, transfer):
@@ -581,11 +601,19 @@ class Engine:
 
     @staticmethod
     def launched(session, transfer):
-        """The session's first prompt is the launch command `open` / `handoff --launch` gave it."""
+        """The session's first prompt is the launch command `open` / `handoff --launch` gave it,
+        possibly from the directory the state was in at that time."""
         command = (transfer or {}).get("command")
-        return bool(transfer and transfer.get("destination") == session.endpoint and session.events
-                    and session.events[0].kind == "user" and isinstance(command, list) and command
-                    and session.events[0].text == command[-1])
+        if not (transfer and transfer.get("destination") == session.endpoint and session.events
+                and session.events[0].kind == "user" and isinstance(command, list) and command):
+            return False
+        prompt, given = session.events[0].text, command[-1]
+        if prompt == given:
+            return True
+        # Adapter.launch: "Read <path> and continue ... <marker with the transfer id>".
+        context = re.compile(r"Read [^\r\n]*[\\/]handoffs[\\/]" + re.escape(str(transfer.get("id"))) + r"[\\/]context\.md( and .*)", re.S)
+        prompt, given = context.fullmatch(prompt), context.fullmatch(given)
+        return bool(prompt and given and prompt.group(1) == given.group(1))
 
     def delivered(self, endpoint, transfer):
         """Whether a context bound to a session of endpoint could have reached it: a harness with a
@@ -660,9 +688,13 @@ class Engine:
             return False
         try:
             pointer = json.loads(self.inbox_path(item["destination"], item["workspace"]).read_text(encoding="utf-8-sig"))
-            return isinstance(pointer, dict) and isinstance(pointer.get("updated"), str) and instant(pointer["updated"]) >= instant(item["updated"])
+            if pointer.get("id") == item.get("id") and not os.path.isfile(pointer["context"]):
+                return False  # written before the state directory moved
+            return isinstance(pointer.get("updated"), str) and instant(pointer["updated"]) >= instant(item["updated"])
         except (OSError, ValueError, SyncError):
             return False
+        except (AttributeError, KeyError, TypeError):
+            return False  # not a pointer
 
     def plan(self, session, destination, mode="auto", budget=DEFAULT_BUDGET, note="", _revision=None, _serialization=None,
              explicit=False):
@@ -751,15 +783,19 @@ class Engine:
             if isinstance(data, Blob):
                 write_blob(path, data)
                 continue
-            if finished and path == item["context"] and Path(path).is_file():
-                continue  # sessions started from this text are recognized by it (see lineage)
             expected = None
+            if path == item["context"] and Path(path).is_file():
+                kept = current_context(item)
+                if kept is not None:
+                    data, expected = kept.encode("utf-8"), file_sha(path)
             target = path == item.get("target")
             if target and not Path(path).exists() and present(path):
                 # Codex compressed or archived this import; writing it again would duplicate the thread.
                 # Keep the digest of what was written then, which is what the compressed copy holds.
                 if previous and previous.get("target_sha"):
                     item = dict(item, target_sha=previous["target_sha"])
+                if not finished:
+                    item = self.adopted(next(place for place in native_places(path) if place.is_file()), item)
                 continue
             if target and Path(path).exists():
                 current = file_sha(path)
@@ -768,7 +804,7 @@ class Engine:
                     continued = True
                     item = dict(item, target_sha=previous["target_sha"])
                     continue
-                if current == item["target_sha"] or previous and current == previous.get("target_sha"):
+                if current == item["target_sha"] or finished and current == previous.get("target_sha"):
                     # An existing native history is never rewritten: a harness can continue it at any
                     # moment, and no check-then-replace is atomic against that. The copy from an
                     # earlier or interrupted attempt of this transfer is kept as it is, even when
@@ -782,6 +818,7 @@ class Engine:
                     # digest is recorded only while it holds nothing but the import; without one,
                     # prune never removes it.
                     from .prune import unchanged
+                    item = self.adopted(path, item)
                     continued = not unchanged(Path(path), item)
                     item = dict(item, target_sha="" if continued else current)
                     continue
@@ -811,6 +848,18 @@ class Engine:
         if instant(item["updated"]) >= old_instant:
             atomic_write(pointer, json_bytes(result), replace=True)
         return dict(result, continued=True) if continued else result
+
+    def adopted(self, path, item):
+        """item with the baseline the import at path was written with. Its text can differ from this
+        rendering, because it names the archive in the state directory of that time; lineage would
+        take the difference for an edit of the imported history."""
+        try:
+            events = self.adapters[item["destination"]].read(SessionRef(item["native_id"], str(path))).events
+        except (OSError, SyncError):
+            return item
+        if len(events) < item["baseline_count"] or MARKER + item["id"] + "]" not in events[0].text:
+            return item
+        return dict(item, baseline_sha=event_fingerprint(events[:item["baseline_count"]]))
 
     def handoff(self, session, destination, **kwargs):
         return self.apply(*self.plan(session, destination, **kwargs))
@@ -1036,7 +1085,7 @@ class Engine:
         if budget is None:
             budget = injection_budget(self.adapters[destination]) if destination in self.adapters else DEFAULT_BUDGET
         stored = self.store.transfer(self.transfer_id(session, destination, False, budget, revision=revision))
-        if self.complete(stored):
+        if self.complete(stored) and current_context(stored) == Path(stored["context"]).read_bytes().decode("utf-8"):
             return stored  # this exact handoff exists; a new session need not render it again
         floor = min_free_bytes(self.config)
         if floor and not self.dry_run and free_bytes(self.directory) < floor:

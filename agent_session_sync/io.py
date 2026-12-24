@@ -624,6 +624,16 @@ def salvage(line, bad, issues, number):
         return None  # nested too deeply to be a record; refused like any invalid line
 
 
+def native_places(target):
+    """Where the file written at target can be: there, as the .zst Codex compresses a cold rollout
+    into, or in archived_sessions/ after `codex archive`. Codex keeps its modification time."""
+    path = Path(target)
+    places = [path]
+    if len(path.parts) >= 5 and path.parts[-5] == "sessions":
+        places.append(path.parents[4] / "archived_sessions" / path.name)
+    return places[:1] + [Path(str(places[0]) + ".zst")] + [p for a in places[1:] for p in (a, Path(str(a) + ".zst"))]
+
+
 def atomic_write(path, data, expected=None, replace=False):
     """Unknown destinations are never replaced. expected is the owned baseline.
 

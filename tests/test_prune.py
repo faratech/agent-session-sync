@@ -282,11 +282,14 @@ class PruneTests(Workspace):
         engine = self.engine()
         items = self.revisions(engine, 3)
         items.append(engine.handoff(self.read("codex"), "muse"))
+        partial = Path(items[0]["context"]).with_name(TEMPORARY_PREFIX + "killed")
+        partial.write_bytes(b"partial")
         for item in items:
             age_transfer(self.state, item, 30)
         expected = prune(engine.store, self.state, 7, dry_run=True)
         actual = prune(engine.store, self.state, 7)
         self.assertGreater(actual["archives_removed"], 0)
+        self.assertFalse(partial.exists(), "it went with its handoff folder")
         self.assertEqual({k: v for k, v in expected.items() if k != "dry_run"}, {k: v for k, v in actual.items() if k != "dry_run"})
 
     def test_an_injected_context_stays_while_its_session_is_active(self):
@@ -298,8 +301,9 @@ class PruneTests(Workspace):
         engine.store.db.execute("INSERT INTO metadata VALUES (?, ?)", ("binding:agy:" + session.native_id, injected["id"]))
         engine.store.db.commit()
         newer = engine.handoff(self.grow("codex", "Much later."), "agy", mode="context")
-        stamp_transfer(injected, time.time() - 5 * 3600 - 1)
-        stamp_transfer(newer, time.time() - 5 * 3600)
+        bucket = (time.time() - 5 * 3600) // THIN_BUCKET_SECONDS * THIN_BUCKET_SECONDS
+        stamp_transfer(injected, bucket - 2)
+        stamp_transfer(newer, bucket - 1)
         age([session.source_path], 0)
         prune(engine.store, self.state, 3)
         self.assertFalse(self.gone(injected), "the agent was told to read this archive")

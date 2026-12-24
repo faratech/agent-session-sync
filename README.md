@@ -413,8 +413,9 @@ because the next sync only checks each route's newest transfer.
 The state directory can be moved while nothing uses it: archives and handoffs are
 found by conversation and transfer, not by the path they were written to. Install the
 automation again with the new `--state-dir` afterwards, because hooks and the
-scheduler name the directory. If the index is lost, existing imports are adopted as
-they are, and prune never deletes one it cannot prove unchanged.
+scheduler name the directory. A conversation that began from a handoff before the move
+still names the archive's old path in its own text. If the index is lost, existing
+imports are adopted as they are, and prune never deletes one it cannot prove unchanged.
 
 `sync.log` and `memory-sync.log` are cut to their last 256 KB once they pass 1 MB. A
 scheduled or hook-started sync (`--quiet`) prints a standing error once a day; its exit

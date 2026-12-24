@@ -1,6 +1,7 @@
 import isolation  # noqa: F401  (first: keeps tests off the real state and config)
 import json
 import os
+import re
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -12,6 +13,7 @@ from agent_session_sync import legacy
 from agent_session_sync.adapters import SessionRef
 from agent_session_sync.engine import Engine
 from agent_session_sync.io import SyncError, read_records
+from agent_session_sync.model import Event, Session
 from agent_session_sync.prune import prune
 
 
@@ -73,12 +75,54 @@ class MovedStateDirectory(LedgerWorkspace):
         before = engine.store.db.execute("SELECT count(*) FROM transfers").fetchone()[0]
         engine = self.reopened(engine, self._moved(engine))
         self.assertEqual(len(self.lineage_of(engine, first).events), full, "the parent archive is found")
+        natives = {path: path.read_bytes() for path in self.base.glob("cl*/projects/*/*.jsonl")}
+        engine.sync(days=None)  # renews the contexts and pointers a start hook uses
         self.assertEqual(engine.sync(days=None), [])
+        self.assertEqual({path: path.read_bytes() for path in self.base.glob("cl*/projects/*/*.jsonl")}, natives)
         self.assertEqual(engine.errors, [])
         self.assertEqual(engine.store.db.execute("SELECT count(*) FROM transfers").fetchone()[0], before)
         again = engine.incoming("muse", str(self.project))
         self.assertEqual(again["id"], injected["id"])
         self.assertTrue(Path(again["context"]).is_file(), "a start hook can read the context it is given")
+        named = re.search(r"(?m)^Full portable transcript: (.*)$", Path(again["context"]).read_text(encoding="utf-8")).group(1)
+        self.assertTrue(Path(named).is_file(), "and the agent the archive it names")
+
+    def test_a_start_hook_right_after_a_move_names_the_archive_where_it_is(self):
+        engine = self.engine()
+        engine.sync(days=None)
+        given = engine.incoming("muse", str(self.project))
+        noted = engine.handoff(self.read("codex"), "muse", note="Mind the tests.\nFull portable transcript: /quoted\nFull handoff note/details: /quoted")
+        text = Path(given["context"]).read_text(encoding="utf-8")
+        engine = self.reopened(engine, self._moved(engine))
+        again = engine.incoming("muse", str(self.project))
+        self.assertEqual(again["id"], given["id"])
+        now = Path(again["context"]).read_text(encoding="utf-8")
+        self.assertNotIn(str(self.state), now)
+        self.assertIn("Full portable transcript: " + again["archive"], now)
+        noted = engine.handoff(self.read("codex"), "muse", note=noted["note"])
+        named = re.findall(r"(?m)^Full [a-z /]+: (.*)$", Path(noted["context"]).read_text(encoding="utf-8"))
+        self.assertEqual(named, [noted["archive"], str(Path(noted["context"]).with_name("manifest.json")), "/quoted", "/quoted"])
+        # A session that was given the text before the move is still recognized by it.
+        session = Session("muse", "injected", str(self.project), [Event("c", "user", text), Event("p", "user", "Go on."), Event("a", "assistant", "Done.")],
+                          provenance={"transfer_id": given["id"], "context": True})
+        self.assertTrue(engine.lineage(session).parent)
+
+    def test_repeating_an_open_after_a_move_keeps_the_lineage_of_the_first(self):
+        engine = self.engine()
+        first = engine.handoff(self.read("codex"), "muse", explicit=True)
+        def launched():
+            return Session("muse", "launched", str(self.project), [Event("l", "user", first["command"][-1]), Event("a", "assistant", "Continuing.")],
+                           provenance={"transfer_id": first["id"], "context": True})
+        parent = engine.lineage(launched()).parent
+        self.assertTrue(parent)
+        engine = self.reopened(engine, self._moved(engine))
+        again = engine.handoff(self.read("codex"), "muse", explicit=True)
+        self.assertEqual(again["id"], first["id"])
+        self.assertNotEqual(again["command"], first["command"])
+        self.assertEqual(engine.lineage(launched()).parent, parent)
+        other = launched()
+        other.events[0].text = other.events[0].text.replace(first["id"], "0" * 8 + first["id"][8:])
+        self.assertFalse(engine.lineage(other).parent)
 
     def _moved(self, engine):
         engine.close()
@@ -155,6 +199,72 @@ class LostLedger(LedgerWorkspace):
         self.assertEqual(prune(engine.store, self.state, 7)["native_copies_removed"], 0)
         self.assertEqual(target.read_bytes(), continued)
 
+    def imports(self):
+        return sorted(p for pattern in ("claude/projects/*/*.jsonl", "codex/sessions/**/*.jsonl") for p in self.base.glob(pattern))
+
+    def test_another_state_directory_adopts_the_imports_as_what_they_are(self):
+        engine = self.engine()
+        engine.sync(days=None)
+        first = next(json.loads(row[0]) for row in engine.store.db.execute(
+            "SELECT document FROM transfers WHERE destination='claude' AND source_key LIKE 'codex:%'"))
+        self.continue_import(first)
+        full = len(self.read("codex").events) + 1
+        files, conversations = self.imports(), len(engine.scan(days=None))
+        other = self.reopened(engine, self.base / "another state")
+        other.sync(days=None)
+        self.assertEqual(other.errors, [])
+        self.assertEqual(len(other.scan(days=None)), conversations)
+        self.assertEqual(len(self.lineage_of(other, first).events), full, "the continuation is merged with its parent")
+        other.sync(days=None)
+        self.assertEqual(other.sync(days=None), [])
+        self.assertEqual(other.errors, [])
+        written = [path for path in self.imports() if path not in files]
+        # The continuation goes on twice: a pass without a ledger cannot tell where it came from.
+        self.assertLessEqual(len(written), 2)
+
+    def test_an_import_codex_archived_is_adopted_with_the_text_it_holds(self):
+        engine = self.engine()
+        item = engine.handoff(self.read("claude"), "codex")
+        target = Path(item["target"])
+        folder = self.base / "codex" / "archived_sessions"
+        folder.mkdir()
+        target.rename(folder / target.name)
+        other = self.reopened(engine, self.base / "another state")
+        again = other.handoff(self.read("claude"), "codex")
+        self.assertEqual((again["id"], again["baseline_sha"]), (item["id"], item["baseline_sha"]))
+        self.assertFalse(target.exists(), "it stays archived")
+
+    def test_a_ledger_lost_with_the_state_directory_moved_is_rebuilt(self):
+        for how in ("moved", "alias"):
+            with self.subTest(how=how):
+                if how == "alias" and os.name == "nt":
+                    continue  # symlinks need a privilege on Windows
+                self.doCleanups()
+                self.setUp()
+                engine = self.engine()
+                engine.sync(days=None)
+                engine.close()
+                files = self.imports()
+                (self.state / "sessions.sqlite3").unlink()
+                directory = self.base / how
+                if how == "moved":
+                    self.state.rename(directory)
+                else:
+                    directory.symlink_to(self.state, target_is_directory=True)
+                engine = self.reopened(engine, directory)
+                engine.sync(days=None)
+                self.assertEqual(engine.errors, [])
+                self.assertEqual(engine.sync(days=None), [])
+                self.assertEqual(self.imports(), files)
+
+    def test_a_context_that_belongs_to_nobody_is_still_refused(self):
+        engine = self.engine()
+        item, files = engine.plan(self.read("codex"), "muse")
+        Path(item["context"]).parent.mkdir(parents=True)
+        Path(item["context"]).write_text("Notes of my own.\n", encoding="utf-8")
+        with self.assertRaises(SyncError):
+            engine.apply(item, files)
+
     def test_a_foreign_file_at_an_import_path_is_still_refused(self):
         engine = self.engine()
         for destination, content in (("claude", {"type": "user", "sessionId": "someone-else"}),
@@ -184,6 +294,44 @@ class LostLedger(LedgerWorkspace):
         engine.store.db.commit()
         prune(engine.store, self.state, 7)
         self.assertTrue(Path(first["archive"]).is_file())
+
+    def test_prune_finds_a_continuation_that_codex_compressed_or_archived(self):
+        for place in ("compressed", "archived", "archived and compressed"):
+            with self.subTest(place=place):
+                self.doCleanups()
+                self.setUp()
+                engine = self.engine()
+                first = engine.handoff(self.read("claude"), "codex")
+                target = Path(first["target"])
+                self.append(target, {"timestamp": "2026-10-15T11:00:00Z", "type": "event_msg", "payload": {"type": "user_message", "message": "Go on."}})
+                self.append(self.paths["claude"], {"type": "user", "uuid": "later", "parentUuid": self.read("claude").events[-1].id,
+                                                   "sessionId": IDS["claude"], "cwd": str(self.project), "timestamp": "2026-10-15T12:00:00Z",
+                                                   "message": {"role": "user", "content": "A later turn."}})
+                second = engine.handoff(self.read("claude"), "codex")
+                self.assertNotEqual(second["id"], first["id"])
+                age_transfer(self.state, first, 30)
+                age_transfer(self.state, second, 30)
+                age([target], 29)
+                folder = target.parent if place == "compressed" else self.base / "codex" / "archived_sessions"
+                folder.mkdir(exist_ok=True)
+                target.rename(folder / (target.name + (".zst" if "compressed" in place else "")))
+                self.lose(engine)
+                prune(engine.store, self.state, 7)
+                self.assertTrue(Path(first["archive"]).is_file())
+
+    def test_prune_keeps_the_parent_of_a_continuation_adopted_long_after(self):
+        engine = self.engine()
+        first = engine.handoff(self.read("codex"), "claude")
+        target = self.continue_import(first)
+        self.lose(engine)
+        again = engine.handoff(self.read("codex"), "claude", explicit=True)
+        self.assertEqual((again["id"], again["target_sha"]), (first["id"], ""))
+        second = engine.handoff(self.grow(), "claude")
+        for item in (first, second):
+            age_transfer(self.state, item, 30)
+        age([target], 40)  # older than the manifest its adoption wrote
+        prune(engine.store, self.state, 7)
+        self.assertEqual(len(self.lineage_of(engine, first).events), len(self.read("codex").events))
 
 
 class SelectionErrors(LedgerWorkspace):

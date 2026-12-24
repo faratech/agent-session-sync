@@ -44,7 +44,7 @@ import time
 from pathlib import Path
 
 from .blobs import BLOB_DIR, references_from_file
-from .io import TEMPORARY_PREFIX, SyncError, frame_content_size, read_zstd, zstd_decompress
+from .io import TEMPORARY_PREFIX, SyncError, frame_content_size, native_places, read_zstd, zstd_decompress
 from .store import lineage_summary, load_document
 
 DEFAULT_RETENTION_DAYS = 3
@@ -187,7 +187,10 @@ def live_transfers(store, directory):
         if not target or transfer_id in keep:
             continue
         written = _mtime(Path(item.get("context", "")).with_name("manifest.json")) if item.get("context") else None
-        touched = _mtime(target)
+        if item.get("target_sha") == "":
+            keep.add(transfer_id)  # adopted after it had been continued (see Engine.apply)
+            continue
+        touched = max((at for at in map(_mtime, native_places(target)) if at is not None), default=None)
         if touched is not None and (written is None or touched > written + TOUCH_SLACK_SECONDS):
             keep.add(transfer_id)
     inbox = directory / "inbox"
@@ -567,6 +570,7 @@ def prune(store, directory, retention_days=DEFAULT_RETENTION_DAYS, dry_run=False
         report["bytes_freed"] += stat.st_size
 
     handoffs = directory / "handoffs"
+    emptied = set()
     if handoffs.is_dir():
         for folder in handoffs.iterdir():
             if not folder.is_dir() or folder.name in keep or folder.name in recent:
@@ -581,6 +585,7 @@ def prune(store, directory, retention_days=DEFAULT_RETENTION_DAYS, dry_run=False
                     continue
             report["bytes_freed"] += size
             report["handoffs_removed"] += 1
+            emptied.add(folder)
 
     archives = directory / "archives"
     removed = set()
@@ -607,17 +612,18 @@ def prune(store, directory, retention_days=DEFAULT_RETENTION_DAYS, dry_run=False
                 report["archives_removed"] += 1
                 removed.add(snapshot)
         collect_blobs(archives, removed, settle, dry_run, report)
-    remove_temporaries(directory, settle, dry_run, report)
+    remove_temporaries(directory, settle, dry_run, report, emptied)
     return report
 
 
-def remove_temporaries(directory, settle, dry_run, report):
+def remove_temporaries(directory, settle, dry_run, report, emptied=()):
     """Remove what an interrupted write left beside its destination (see io.atomic_write). Every
-    writer in the state directory holds the sync lock, as prune's caller does, or is long done."""
+    writer in the state directory holds the sync lock, as prune's caller does, or is long done.
+    emptied: folders already counted, which a dry run still finds."""
     for pattern in ("", "archives/*/", "handoffs/*/", "inbox/*/*/"):
         for path in directory.glob(pattern + TEMPORARY_PREFIX + "*"):
             written = _mtime(path)
-            if written is None or written >= settle or not path.is_file():
+            if written is None or written >= settle or path.parent in emptied or not path.is_file():
                 continue
             size = _freed(path)
             if not dry_run and not _unlink(path):
