@@ -5,13 +5,13 @@ import re
 import subprocess
 import tempfile
 import time
+from contextlib import closing
 from dataclasses import dataclass
-from io import BytesIO
 from pathlib import Path
 
 from .discovery import Installation
-from .io import (MAX_TRANSCRIPT_BYTES, SyncError, appended_matches, read_records, read_zstd, read_zstd_head, digest,
-                 json_bytes, loads, workspace_path, zstd_available, zstd_content_size, zstd_first_line)
+from .io import (MAX_FILE_BYTES, MAX_TRANSCRIPT_BYTES, Room, SyncError, TranscriptTooLarge, appended_matches, content_blocks,
+                 digest, json_bytes, loads, nobody_uses, read_records, split_lines, whole, workspace_path, zstd_available, zstd_first_line)
 from .model import Event, Session, MARKER, identity, timestamp
 
 WORKSPACE_UNKNOWN = "workspace unknown; supply workspace_map or capture a hook notification"
@@ -178,7 +178,9 @@ ROLLOUT_NAME = re.compile(r"(?:^rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-)?([a-f0-
 # Engine.scan stamps a parse with this issue with the state of that rollout's files too.
 INHERITED_UNAVAILABLE = "inherited history unavailable; earlier turns are missing"
 # Session issue: the history is known to be over the read limit. This does not change; it can be cached.
-INHERITED_TOO_LARGE = "inherited history exceeds the {:g} MiB read limit; earlier turns are missing".format(MAX_TRANSCRIPT_BYTES / (1 << 20))
+INHERITED_TOO_LARGE, INHERITED_FILES_TOO_LARGE = (
+    "inherited history exceeds the {:g} MiB read limit; earlier turns are missing".format(limit / (1 << 20))
+    for limit in (MAX_TRANSCRIPT_BYTES, MAX_FILE_BYTES))
 MAX_ANCESTORS = 256
 
 
@@ -216,6 +218,16 @@ def typed_among(content, prompt):
 class Codex(Adapter):
     native_import = True
     format_name = "rollout JSONL (session_meta / response_item)"
+    # Encrypted reasoning, token counts, the world state, a compaction's copy of the history and the
+    # events that repeat a response item: most of a long rollout. Whatever parse() reads is excepted here.
+    unused = (re.compile(
+        rb'\{"timestamp":"[^"\\]*",(?:"ordinal":\d+,)?"type":"(?:'
+        rb'(?!(?:session_meta|response_item|event_msg)")'
+        rb'|response_item","payload":\{"type":"(?!(?:message|function_call|custom_tool_call|local_shell_call|web_search_call'
+        rb'|function_call_output|custom_tool_call_output)")'
+        rb'|event_msg","payload":\{"type":"(?!(?:user_message|item_completed|thread_rolled_back)")'
+        rb'|event_msg","payload":\{"type":"item_completed",(?:"\w+":"[^"\\]*",)*"item":\{"type":"(?!UserMessage")'
+        rb')'), re.compile(rb'\{\s*"timestamp"'))
 
     def keeps_workspace(self, path, size):
         return not str(path).endswith(".zst")  # the first session_meta names the workspace
@@ -284,17 +296,16 @@ class Codex(Adapter):
         A forked thread, or one reverted to an earlier prompt, starts a rollout that holds only
         its own records. history_base in its session_meta names the rollout before it.
         """
-        records, issues, source_sha = super().load(ref)
+        room = Room()
+        records, issues, source_sha = read_records(ref.path, self.unused, room)
         head = next((r for r in records if r.get("type") == "session_meta"), {})
         meta = head.get("payload")
         if not isinstance(meta, dict) or meta.get("history_base") is None or self.is_subagent(meta):
             return records, issues, source_sha
         rest = [r for r in records if r is not head]
         name = ROLLOUT_NAME.search(Path(ref.path).name)
-        # Codex records the decoded size in a compressed rollout.
-        size = ref.path.endswith(".zst") and zstd_content_size(ref.path) or Path(ref.path).stat().st_size
         inherited, provenance, missing, found = self.inherited(
-            meta["history_base"], (name.group(2) or name.group(1)) if name else meta.get("id"), MAX_TRANSCRIPT_BYTES - size)
+            meta["history_base"], (name.group(2) or name.group(1)) if name else meta.get("id"), Room(MAX_TRANSCRIPT_BYTES - room.kept))
         if missing and not provenance and self.is_v1_import(meta):
             provenance = {"legacy_import": True, "target": ""}  # it copied the instructions of the import that is gone
         if provenance and not head.get("agent_session_sync") and (not provenance.get("legacy_import") or self.prompts(rest)):
@@ -321,65 +332,73 @@ class Codex(Adapter):
             total += end if meta else 0
         return total
 
-    def inherited(self, base, own, budget):
+    def inherited(self, base, own, room):
         """(records, import provenance, unreadable rollout or "", issues) of the rollouts that rollout
-        `own` continues, oldest first.
+        `own` continues, oldest first: as many of the latest as there is room for.
 
         base names an earlier rollout by rollout id and the offset just after the last record taken
         from it, in decoded bytes. That rollout can itself continue another one. Those that can
         be read are kept: they directly precede this rollout's own turns.
         """
-        segments, provenance, missing, issues, seen, rollout = [], None, "", [], {own}, ""
+        segments, provenance, missing, issues, seen, rollout, size = [], None, "", [], {own}, "", 0
         try:
             paths = self.copies()
             while base is not None:
                 rollout, end = base["thread_id"], base["end_byte_offset"]
                 if rollout in seen or len(seen) > MAX_ANCESTORS or type(end) is not int or end <= 0:
                     raise SyncError("invalid history_base")
-                if end > budget:
-                    issues.append(INHERITED_TOO_LARGE)
+                size += end
+                if size > MAX_FILE_BYTES:
+                    issues.append(INHERITED_FILES_TOO_LARGE)
                     break
                 seen.add(rollout)
-                budget -= end
-                records, path = self.read_prefix(paths.get(rollout, []), end, issues)
+                records, path = self.read_prefix(paths.get(rollout, []), end, issues, room)
                 head = next(r for r in records if r.get("type") == "session_meta")
                 segments.append([r for r in records if r.get("type") != "session_meta"])
                 provenance = head.get("agent_session_sync") or provenance
                 base = head["payload"].get("history_base")
                 if base is None and not provenance and self.is_v1_import(head["payload"]):
                     provenance = {"legacy_import": True, "target": path}  # the registry knows it by this path
+        except TranscriptTooLarge:
+            issues.append(INHERITED_TOO_LARGE)
         except (SyncError, OSError, KeyError, TypeError, AttributeError, StopIteration):
             issues.append(INHERITED_UNAVAILABLE)
             missing = str(rollout) or "unknown"
         return [r for segment in reversed(segments) for r in segment], provenance, missing, list(dict.fromkeys(issues))
 
-    @staticmethod
-    def read_prefix(paths, size, issues):
+    def read_prefix(self, paths, size, issues, room):
         """The records in the first size decoded bytes of a rollout, from the first copy that has them,
         and the path of its plain file."""
         for plain, path in ((plain, p) for plain in paths for p in (plain, plain + ".zst")):
+            if path.endswith(".zst") and not zstd_available():
+                continue
+            records, damaged, taken, left = [], False, 0, Room(room.limit - room.kept)
             try:
-                with open(path, "rb") as stream:
-                    if not path.endswith(".zst"):
-                        raw = stream.read(size)
-                    else:
-                        raw = read_zstd_head(path, stream, size)
-                        if raw is None:
-                            raw = read_zstd(path, stream, MAX_TRANSCRIPT_BYTES)[:size]
+                with open(path, "rb", buffering=0) as stream, closing(content_blocks(path, stream, size)) as blocks:
+                    for line, last in split_lines(blocks, path, left.limit):
+                        taken += len(line) + (not last)
+                        skip = nobody_uses(line, self.unused)
+                        if last or skip and whole(line):
+                            continue
+                        if not skip:
+                            left.add(len(line) + 1, path)
+                        try:
+                            record = loads(line)
+                        except ValueError:
+                            record = None
+                        if isinstance(record, dict):
+                            records += [] if skip else [record]
+                        elif line.strip():
+                            damaged = True
+            except TranscriptTooLarge:
+                raise
             except (OSError, SyncError):
                 continue
-            if len(raw) < size or not raw.endswith(b"\n"):
+            if taken < size or line:
                 continue  # not the file this position was taken from
-            records = []
-            for line in BytesIO(raw):
-                try:
-                    record = loads(line)
-                except ValueError:
-                    record = None
-                if isinstance(record, dict):
-                    records.append(record)
-                elif line.strip():
-                    issues.append("damaged record in inherited history dropped")  # Codex skips it too
+            if damaged:
+                issues.append("damaged record in inherited history dropped")  # Codex skips it too
+            room.kept += left.kept
             return records, plain
         raise SyncError("no readable copy")
 

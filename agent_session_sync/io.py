@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import sys
 import ntpath
+from contextlib import closing
 from dataclasses import dataclass
 from io import BufferedReader
 from pathlib import Path
@@ -19,7 +20,15 @@ class SyncError(Exception):
     pass
 
 
+class TranscriptTooLarge(SyncError):
+    pass
+
+
+# The records kept of one conversation, as they stand in its files, and the size of one file (decoded).
+# Only an adapter that leaves records out reads a file larger than what it may keep.
 MAX_TRANSCRIPT_BYTES = 256 << 20
+MAX_FILE_BYTES = 2 << 30
+BLOCK = 1 << 20
 # Names of files atomic_write has not finished; prune removes the ones a killed process left.
 TEMPORARY_PREFIX = ".session-sync-"
 SURROGATE_ESCAPE = re.compile(r"\\u[dD][89a-fA-F]")
@@ -276,6 +285,54 @@ def exclusive_copy(path, pieces):
         raise
 
 
+class Room:
+    """What may be kept of one conversation's records, across all the files it is read from."""
+
+    def __init__(self, limit=None):
+        self.limit, self.kept = MAX_TRANSCRIPT_BYTES if limit is None else limit, 0
+
+    def add(self, size, path):
+        self.kept += size
+        if self.kept > self.limit:
+            raise transcript_too_large(path, self.limit)
+
+
+def content_blocks(path, stream, size=None):
+    """The content of an open transcript, decompressed for a .zst, block by block: all, or its first size bytes."""
+    with closing(zstd_blocks(path, stream) if str(path).lower().endswith(".zst") else plain_blocks(stream)) as blocks:
+        for block in blocks:
+            if size is not None:
+                block = block[:size]
+                size -= len(block)
+            yield block
+            if size == 0:
+                return
+
+
+def plain_blocks(stream):
+    yield from iter(lambda: stream.read(BLOCK), b"")
+
+
+def split_lines(blocks, path, limit):
+    """(line without its LF, whether it is what follows the last LF) for each line of content read in
+    blocks. JSON permits U+0085/U+2028/U+2029 inside strings; only LF (with optional CR) delimits
+    JSONL records, and it never occurs inside a multibyte UTF-8 sequence."""
+    parts, size = [], 0  # of a line that is not complete yet
+    for block in blocks:
+        first, *rest = block.split(b"\n")
+        parts.append(first)
+        size += len(first)
+        if size > limit:
+            raise transcript_too_large(path, limit)
+        if rest:
+            yield b"".join(parts), False
+            parts = [rest.pop()]
+            size = len(parts[0])
+            for line in rest:
+                yield line, False
+    yield b"".join(parts), True
+
+
 def nobody_uses(line, unused):
     """Whether a JSONL line (bytes) starts as a record that parse() never reads and holds none that it does.
     See Adapter.unused; no when in doubt."""
@@ -293,29 +350,136 @@ def whole(line):
     return line.endswith((b"}", b"}\r")) and line.count(b"{") == line.count(b"}") and b'}{"' not in line and b"\0" not in line
 
 
-def read_records(path, unused=None):
+def decode_line(path, number, chunk, last):
+    """(records on a JSONL line, JSON error of a record cut short at its end or None, issues). Raises
+    for any other content, except in the last line: that one can still be being written."""
+    bad, notes = None, []
+    try:
+        line = chunk.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        # A record cut short or torn inside a multibyte character: keep the bad bytes as lone
+        # surrogates (strict decoding never yields them) and let the recovery below decide.
+        bad = SyncError("invalid UTF-8 in {}: line {}: {}".format(path, number, exc))
+        line = chunk.decode("utf-8", "surrogateescape")
+    if not line.strip(" \t\r"):
+        return [], None, []
+    found, cut = [], None
+    try:
+        record = loads(line, bad is None)
+    except ValueError as exc:
+        error = SyncError("invalid JSON at {}:{}: {}".format(path, number, exc))
+        try:
+            found, cut = salvage(line, bad, notes, number) or ([], exc if cut_short(line, exc) else None)
+        except SyncError as invalid:
+            error = invalid
+    else:
+        if bad is None:
+            if not isinstance(record, dict):
+                raise SyncError("expected object at {}:{}".format(path, number))
+            return [record], None, []
+        error = bad  # invalid bytes inside a record that is otherwise complete
+    if last and (bad is not None or not line.endswith("\r")):
+        if found and cut is None:
+            return found, None, notes
+        return found, None, (notes if found else []) + ["incomplete trailing record deferred"]
+    if not found and cut is None:
+        raise error
+    return found, cut, notes
+
+
+def parse_lines(path, lines, unused, room):
+    """(records, issues) of a JSONL transcript, given as split_lines does."""
+    records, issues, truncated = [], [], None
+    for number, (chunk, last) in enumerate(lines, 1):
+        if number == 1 and chunk.startswith(codecs.BOM_UTF8):
+            chunk = chunk[len(codecs.BOM_UTF8):]
+        # The first record is kept in any case: parse() tells a transcript without a record it needs from an empty one.
+        skip, found, cut = unused and records and nobody_uses(chunk, unused), [], None
+        complete = skip and whole(chunk)
+        if not complete:
+            if not skip:
+                room.add(len(chunk) + (not last), path)
+            found, cut, notes = decode_line(path, number, chunk, last)
+            complete = bool(found)
+            issues.extend(notes)
+        if truncated is not None and complete:
+            issues.append("record cut short at line {} dropped; later records were kept".format(truncated[0]))
+            truncated = None
+        if not skip:
+            records.extend(found)
+        if cut is not None:
+            if truncated is not None:
+                raise SyncError("invalid JSON at {}:{}: {}".format(path, number, cut))
+            # A crash can cut a record short; it is skipped only once the writer is seen to continue.
+            truncated = (number, cut)
+    if truncated is not None:
+        raise SyncError("invalid JSON at {}:{}: {}".format(path, truncated[0], truncated[1]))
+    return records, issues
+
+
+def parse_document(path, raw):
+    """The records of a single-document .json transcript."""
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise SyncError("invalid UTF-8 in {}: {}".format(path, exc))
+    try:
+        value = loads(text, True)
+    except ValueError as exc:
+        raise SyncError("invalid JSON in {}: {}".format(path, exc))
+    if isinstance(value, dict) and "export_schema_version" in value and value["export_schema_version"] != 1:
+        raise SyncError("unsupported Muse export schema version: {}".format(value["export_schema_version"]))
+    if isinstance(value, dict) and "events" in value:
+        value = value["events"]
+    elif isinstance(value, dict):
+        value = [value]
+    if not isinstance(value, list) or any(not isinstance(r, dict) for r in value):
+        raise SyncError("expected JSON records in {}".format(path))
+    return value
+
+
+def read_records(path, unused=None, room=None):
     """Read a consistent snapshot; only an invalid, unterminated tail is deferred.
 
     JSONL transcripts are append-only, so the bytes up to the size seen at open stay
     valid while a harness keeps writing: they are read from the open handle and kept
     when the same file has not shrunk. A single-document .json must be unchanged.
 
-    The records that unused names (see Adapter.unused) are left out, and most of them not even decoded.
+    They are read line by line, so memory holds the records and not the file. Those that
+    unused names (see Adapter.unused) are left out, and most of them not even decoded.
     """
     path = Path(path)
     suffix = path.suffix.lower()
+    room = Room() if room is None else room
+    limit = MAX_FILE_BYTES if unused and suffix != ".json" else MAX_TRANSCRIPT_BYTES
+    size, sha, failure = 0, hashlib.sha256(), None
+
+    def counted(blocks):
+        nonlocal size
+        for block in blocks:
+            size += len(block)
+            if size > limit:
+                raise transcript_too_large(path, limit)
+            sha.update(block)
+            yield block
+
     with path.open("rb", buffering=0) as stream:
         before = os.fstat(stream.fileno())
-        if before.st_size > MAX_TRANSCRIPT_BYTES:
-            raise transcript_too_large(path, MAX_TRANSCRIPT_BYTES)
+        if before.st_size > limit:
+            raise transcript_too_large(path, limit)
         if suffix == ".zst":
             declared = frame_content_size(stream.read(18))
-            if declared is not None and declared > MAX_TRANSCRIPT_BYTES:
-                raise transcript_too_large(path, MAX_TRANSCRIPT_BYTES)
+            if declared is not None and declared > limit:
+                raise transcript_too_large(path, limit)
             stream.seek(0)
-            raw = read_zstd(path, stream, MAX_TRANSCRIPT_BYTES)
-        else:
-            raw = stream.read(before.st_size)
+        with closing(content_blocks(path, stream, None if suffix == ".zst" else before.st_size)) as blocks:
+            try:
+                if suffix == ".json":
+                    records, issues = parse_document(path, b"".join(counted(blocks))), []
+                else:
+                    records, issues = parse_lines(path, split_lines(counted(blocks), path, room.limit), unused, room)
+            except SyncError as exc:
+                failure = exc
     after = path.stat()
     same = (before.st_dev, before.st_ino) == (after.st_dev, after.st_ino)
     if suffix in (".json", ".zst"):
@@ -323,100 +487,13 @@ def read_records(path, unused=None):
     else:
         # Only growth is an append. An unchanged size with a new mtime is an in-place rewrite,
         # and a smaller file was rewritten even when a coarse clock kept its mtime.
-        consistent = same and len(raw) == before.st_size and (
+        consistent = same and (failure is not None or size == before.st_size) and (
             after.st_size > before.st_size or (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns))
     if not consistent:
         raise SyncError("transcript changed while reading; retry: {}".format(path))
-    issues = []
-    if suffix == ".json":
-        try:
-            text = raw.decode("utf-8-sig")
-        except UnicodeDecodeError as exc:
-            raise SyncError("invalid UTF-8 in {}: {}".format(path, exc))
-        try:
-            value = loads(text, True)
-        except ValueError as exc:
-            raise SyncError("invalid JSON in {}: {}".format(path, exc))
-        if isinstance(value, dict) and "export_schema_version" in value and value["export_schema_version"] != 1:
-            raise SyncError("unsupported Muse export schema version: {}".format(value["export_schema_version"]))
-        if isinstance(value, dict) and "events" in value:
-            value = value["events"]
-        elif isinstance(value, dict):
-            value = [value]
-        if not isinstance(value, list) or any(not isinstance(r, dict) for r in value):
-            raise SyncError("expected JSON records in {}".format(path))
-        return value, issues, digest(raw)
-    records, truncated = [], None
-    # JSON permits U+0085/U+2028/U+2029 inside strings; splitlines treats those
-    # as separators too. Only LF (with optional CR) delimits JSONL records. Lines are
-    # decoded one at a time (LF never occurs inside a multibyte UTF-8 sequence), so a
-    # large transcript is not also held as one decoded string and a list of lines.
-    start = len(codecs.BOM_UTF8) if raw.startswith(codecs.BOM_UTF8) else 0
-    index, last = -1, False
-    while not last:
-        end = raw.find(b"\n", start)
-        last = end < 0
-        index += 1
-        chunk, bad, cut = (raw[start:] if last else raw[start:end]), None, None
-        start = end + 1
-        # The first record is kept in any case: parse() tells a transcript without a record it needs from an empty one.
-        skip = unused and records and nobody_uses(chunk, unused)
-        if skip and whole(chunk):
-            if truncated is not None:
-                issues.append("record cut short at line {} dropped; later records were kept".format(truncated[0]))
-                truncated = None
-            continue
-        try:
-            line = chunk.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            # A record cut short or torn inside a multibyte character: keep the bad bytes as lone
-            # surrogates (strict decoding never yields them) and let the recovery below decide.
-            bad = SyncError("invalid UTF-8 in {}: line {}: {}".format(path, index + 1, exc))
-            line = chunk.decode("utf-8", "surrogateescape")
-        if not line.strip(" \t\r"):
-            continue
-        # The last record can still be being written, up to the middle of a multibyte character.
-        unfinished = last and (bad is not None or not line.endswith("\r"))
-        try:
-            found = [loads(line, bad is None)]
-            if bad is not None:
-                raise bad  # invalid bytes inside a record that is otherwise complete
-        except (ValueError, SyncError) as exc:
-            notes = []
-            try:
-                salvaged = None if exc is bad else salvage(line, bad, notes, index + 1)
-            except SyncError:
-                if not unfinished:
-                    raise
-                salvaged = None
-            if salvaged is not None and (salvaged[0] or truncated is None and not unfinished):
-                found, cut = salvaged
-                issues.extend(notes)
-            elif unfinished:
-                issues.append("incomplete trailing record deferred")
-                break
-            elif exc is bad:
-                raise
-            elif truncated is None and cut_short(line, exc):
-                # A crash can cut a record short; it is skipped only once the writer is seen to continue.
-                truncated = (index + 1, exc)
-                continue
-            else:
-                raise SyncError("invalid JSON at {}:{}: {}".format(path, index + 1, exc))
-        if any(not isinstance(record, dict) for record in found):
-            raise SyncError("expected object at {}:{}".format(path, index + 1))
-        if truncated is not None and found:
-            issues.append("record cut short at line {} dropped; later records were kept".format(truncated[0]))
-            truncated = None
-        if not skip:
-            records.extend(found)
-        if cut is not None and unfinished:
-            issues.append("incomplete trailing record deferred")
-        elif cut is not None:
-            truncated = (index + 1, cut)
-    if truncated is not None:
-        raise SyncError("invalid JSON at {}:{}: {}".format(path, truncated[0], truncated[1]))
-    return records, issues, digest(raw)
+    if failure is not None:
+        raise failure  # what the file holds, not what a rewrite left half done
+    return records, issues, sha.hexdigest()
 
 
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
@@ -478,11 +555,22 @@ _ZSTD = []
 
 
 def transcript_too_large(path, limit):
-    return SyncError("transcript exceeds the {:g} MiB read limit: {}".format(limit / (1 << 20), path))
+    return TranscriptTooLarge("transcript exceeds the {:g} MiB read limit: {}".format(limit / (1 << 20), path))
 
 
 def read_zstd(path, stream, limit, *, require_complete=False):
     """Decode up to limit bytes. Cleanup requires a decoder that can check every frame."""
+    data = bytearray()
+    with closing(zstd_blocks(path, stream, require_complete=require_complete)) as blocks:
+        for block in blocks:
+            if len(data) + len(block) > limit:
+                raise transcript_too_large(path, limit)
+            data.extend(block)
+    return data
+
+
+def zstd_blocks(path, stream, *, require_complete=False):
+    """The decoded content of a zstd file, block by block."""
     try:
         from compression import zstd
     except ImportError:
@@ -490,23 +578,21 @@ def read_zstd(path, stream, limit, *, require_complete=False):
     if zstd is not None:
         try:
             with zstd.ZstdFile(stream) as decoded:
-                data = decoded.read(limit + 1)
+                yield from plain_blocks(decoded)
         except (zstd.ZstdError, EOFError, OSError) as exc:
             raise SyncError("cannot decompress {}: {}".format(path, exc))
-        if len(data) > limit:
-            raise transcript_too_large(path, limit)
         if stream.tell() == 0:
             raise SyncError("cannot decompress {}: empty file".format(path))
-        return data
+        return
     try:
         import zstandard
     except ImportError:
-        return read_zstd_command(path, stream, limit)
+        yield from zstd_command_blocks(path, stream)
+        return
 
     # stream_reader can accept a truncated final frame. decompressobj exposes EOF
     # but has no output limit. At most 1 KiB of input limits the output of even
     # a run of 4-byte RLE blocks to about 32 MiB per call.
-    data = bytearray()
     try:
         decompressor = zstandard.ZstdDecompressor()
         decoder = decompressor.decompressobj()
@@ -515,28 +601,21 @@ def read_zstd(path, stream, limit, *, require_complete=False):
                 raise SyncError("cannot verify all zstd frames in {} with this decoder".format(path))
             # Older releases could only report one frame. Keep that behavior
             # using their bounded streaming interface.
-            for chunk in decompressor.read_to_iter(stream):
-                if len(data) + len(chunk) > limit:
-                    raise transcript_too_large(path, limit)
-                data.extend(chunk)
-            return data
+            yield from decompressor.read_to_iter(stream)
+            return
         for block in iter(lambda: stream.read(1024), b""):
             while block:
                 if decoder.eof:
                     decoder = decompressor.decompressobj()
-                chunk = decoder.decompress(block)
-                if len(data) + len(chunk) > limit:
-                    raise transcript_too_large(path, limit)
-                data.extend(chunk)
+                yield decoder.decompress(block)
                 block = decoder.unused_data
     except zstandard.ZstdError as exc:
         raise SyncError("cannot decompress {}: {}".format(path, exc))
     if not decoder.eof:
         raise SyncError("cannot decompress {}: empty or truncated file".format(path))
-    return data
 
 
-def read_zstd_command(path, stream, limit):
+def zstd_command_blocks(path, stream):
     command = find_program("zstd")
     if command is None:
         raise SyncError("reading compressed {} needs Python 3.14, the zstandard package, or the zstd command".format(path))
@@ -549,15 +628,19 @@ def read_zstd_command(path, stream, limit):
         try:
             with subprocess.Popen([command, "-dc"], stdin=stream, stdout=subprocess.PIPE, stderr=errors,
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
-                timer = Timer(300, process.kill)
-                timer.start()
                 try:
-                    data = process.stdout.read(limit + 1)
-                    if len(data) > limit:
-                        raise transcript_too_large(path, limit)
-                    status = process.wait()
+                    block = True
+                    while block:
+                        # Against a command that hangs. The time the caller takes for a block does not count.
+                        timer = Timer(300, process.kill)
+                        timer.start()
+                        try:
+                            block = process.stdout.read(BLOCK)
+                            status = None if block else process.wait()
+                        finally:
+                            timer.cancel()
+                        yield block
                 finally:
-                    timer.cancel()
                     if process.poll() is None:
                         process.kill()
         except (OSError, subprocess.SubprocessError) as exc:
@@ -566,12 +649,11 @@ def read_zstd_command(path, stream, limit):
             errors.seek(0)
             detail = errors.read(4096).decode("utf-8", "replace").strip()
             raise SyncError("cannot decompress {}: {}".format(path, detail or "zstd exited with status " + str(status)))
-    return data
 
 
-def read_zstd_head(path, stream, size, line=False):
-    """The first size decoded bytes of a zstd stream (line: of its first line), decoding little
-    beyond them. Fewer when the content is shorter; None when only the zstd command could decode it."""
+def read_zstd_head(path, stream, size):
+    """The first line of a zstd stream, at most size bytes of it, decoding little beyond that; None
+    when only the zstd command could decode it."""
     try:
         from compression import zstd
         decoded, error = zstd.ZstdFile(stream), zstd.ZstdError
@@ -584,7 +666,7 @@ def read_zstd_head(path, stream, size, line=False):
         error = zstandard.ZstdError
     try:
         with decoded:
-            return decoded.readline(size) if line else decoded.read(size)
+            return decoded.readline(size)
     except (error, EOFError, OSError) as exc:
         raise SyncError("cannot decompress {}: {}".format(path, exc))
 
@@ -592,7 +674,7 @@ def read_zstd_head(path, stream, size, line=False):
 def zstd_first_line(path, size):
     """The first line (at most size bytes) of a zstd file, with whichever decoder there is."""
     with Path(path).open("rb") as stream:
-        line = read_zstd_head(path, stream, size, line=True)
+        line = read_zstd_head(path, stream, size)
         if line is not None:
             return line
         command = find_program("zstd")

@@ -2,13 +2,19 @@
 import isolation  # noqa: F401  (first: keeps tests off the real state and config)
 import hashlib
 import json
+import os
+import sys
 import time
+import tracemalloc
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from agent_session_sync import io as io_module
-from agent_session_sync.adapters import SessionRef
-from agent_session_sync.io import SyncError, loads, read_records
+from agent_session_sync import adapters as adapters_module, io as io_module
+from agent_session_sync.adapters import INHERITED_FILES_TOO_LARGE, INHERITED_TOO_LARGE, SessionRef
+from agent_session_sync.io import SyncError, find_program, loads, read_records, zstd_available
+from test_codex_rollouts import FORK, SECOND, THREAD, position
+from test_review_round2 import compress, zstd_compress
 from test_sync import IDS, Workspace
 
 
@@ -161,6 +167,229 @@ class ClaudeRecordsNobodyUses(Workspace):
             self.session(self.turn("p1", None, "user", "漢字"))
             self.assertEqual(loads('{"a": "漢字"}'.encode("utf-8")), {"a": "漢字"})
         search.search.assert_not_called()
+
+
+class LargerThanWhatIsKept(Workspace):
+    """#154: what counts is the size of the records kept, not that of the file."""
+
+    ID = THREAD
+
+    def record(self, kind, **payload):
+        return compact({"timestamp": "2026-10-15T11:00:00Z", "type": kind, "payload": payload})
+
+    def message(self, role, text):
+        kind = "input_text" if role == "user" else "output_text"
+        return self.record("response_item", type="message", role=role, content=[{"type": kind, "text": text}])
+
+    def noise(self, size=2000):
+        """What fills a long rollout: nothing of it is part of the conversation."""
+        blob = "{x}" * (size // 3)
+        return [self.record("response_item", type="reasoning", summary=[], encrypted_content=blob),
+                self.record("event_msg", type="token_count", info={"blob": blob}),
+                self.record("event_msg", type="item_completed", thread_id="t", item={"type": "CommandExecution", "aggregated_output": blob}),
+                self.record("event_msg", type="agent_message", message=blob),
+                self.record("world_state", state=blob), self.record("compacted", replacement_history=[blob]),
+                compact({"timestamp": "2026-10-15T11:00:00Z", "ordinal": 7, "type": "token_usage_record", "payload": {"blob": blob}})]
+
+    def rollout(self, thread=THREAD, base=None, noise=(), extra=()):
+        meta = dict({"id": thread, "cwd": str(self.project)}, **({"history_base": base} if base else {}))
+        path = self.adapters["codex"].home / "sessions/2026/10/15" / ("rollout-2026-10-15T11-00-00-" + thread + ".jsonl")
+        lines = [self.record("session_meta", **meta), *noise, self.message("user", "Ask " + thread[-1]), *noise,
+                 self.record("event_msg", type="user_message", message="Ask " + thread[-1]), *noise,
+                 self.message("assistant", "Answer " + thread[-1]), *extra]
+        path.write_bytes(b"\n".join(lines) + b"\n")
+        return path
+
+    def read_codex(self, path, unused=True):
+        adapter = self.adapters["codex"]
+        with mock.patch.object(adapter, "unused", adapter.unused if unused else None):
+            return adapter.read(SessionRef(IDS["codex"], str(path)))
+
+    def limits(self, kept, size=2 << 30):
+        for module in (io_module, adapters_module):
+            for name, limit in (("MAX_TRANSCRIPT_BYTES", kept), ("MAX_FILE_BYTES", size)):
+                patch = mock.patch.object(module, name, limit)
+                patch.start()
+                self.addCleanup(patch.stop)
+
+    def test_a_rollout_larger_than_the_limit_is_read_without_what_nobody_uses(self):
+        path = self.rollout(noise=self.noise())
+        content = path.read_bytes()
+        whole = outcome(self.read_codex(path, unused=False))
+        self.assertEqual(whole[-1], ["Ask 1", "Answer 1"])
+        self.limits(4096)
+        self.assertGreater(len(content), 10 * 4096)
+        with mock.patch.object(io_module, "loads", wraps=loads) as decode:
+            self.assertEqual(outcome(self.read_codex(path)), whole)
+        self.assertEqual(decode.call_count, 4)
+        self.assertEqual(whole[1], hashlib.sha256(content).hexdigest())
+        if zstd_available():
+            session = self.read_codex(compress(path))
+            self.assertEqual((session.revision, session.issues), (whole[0], []))
+
+    def test_every_record_parse_uses_is_kept(self):
+        typed = {"type": "UserMessage", "id": "i", "content": [{"type": "text", "text": "Undone."}]}
+        extra = [self.record("event_msg", type="item_completed", thread_id="t", turn_id="u", item=typed),
+                 self.message("user", "Undone."), self.record("event_msg", type="thread_rolled_back", num_turns=1),
+                 self.record("response_item", type="function_call", name="f", call_id="1", arguments="{}"),
+                 self.record("response_item", type="function_call_output", call_id="1", output="out"),
+                 self.record("response_item", type="custom_tool_call", name="c", call_id="2", input="in"),
+                 self.record("response_item", type="custom_tool_call_output", call_id="2", output="out"),
+                 self.record("response_item", type="local_shell_call", call_id="3", action={"command": ["ls"]}),
+                 self.record("response_item", type="web_search_call", action={"query": "q"})]
+        path = self.rollout(noise=self.noise(), extra=extra)
+        session = self.read_codex(path)
+        self.assertEqual(outcome(session), outcome(self.read_codex(path, unused=False)))
+        self.assertEqual([event.kind for event in session.events],
+                         ["user", "assistant", "tool_call", "tool_result", "tool_call", "tool_result", "tool_call", "tool_call"])
+
+    def test_a_rollout_without_a_session_meta_is_not_an_empty_one(self):
+        path = self.rollout()
+        path.write_bytes(b"\n".join(self.noise()) + b"\n")
+        with self.assertRaisesRegex(SyncError, "lacks session_meta"):
+            self.read_codex(path)
+
+    def test_records_kept_and_file_size_each_have_a_limit_that_the_error_names(self):
+        path = self.rollout(noise=self.noise())
+        size = path.stat().st_size
+        kept = sum(len(record) + 1 for record in path.read_bytes().splitlines() if b"{x}" not in record)
+        packed = Path(str(path) + ".zst")
+        paths = [path] + ([packed] if zstd_available() else [])
+        if len(paths) == 2:
+            half = path.read_bytes().index(b"\n") + 1  # two frames: the first one declares only its own size
+            packed.write_bytes(zstd_compress(path.read_bytes()[:half]) + zstd_compress(path.read_bytes()[half:]))
+        for limits, named in (((kept, size), None), ((kept - 1, size), kept - 1), ((kept, size - 1), size - 1)):
+            self.limits(*limits)
+            for one in paths:
+                with self.subTest(limits=limits, path=one.suffix):
+                    if named is None:
+                        self.assertEqual(len(self.read_codex(one).events), 2)
+                        continue
+                    with self.assertRaises(SyncError) as caught:
+                        self.read_codex(one)
+                    self.assertEqual(str(caught.exception), "transcript exceeds the {:g} MiB read limit: {}".format(named / (1 << 20), one))
+
+    def test_a_reader_that_leaves_nothing_out_refuses_the_file_by_its_size(self):
+        self.limits(1000)
+        path = self.paths["muse"]
+        self.assertGreater(path.stat().st_size, 1000)
+        with mock.patch.object(io_module, "content_blocks", side_effect=AssertionError("read")), self.assertRaisesRegex(SyncError, "read limit"):
+            self.read("muse")
+
+    def test_memory_holds_the_records_and_not_the_file(self):
+        path = self.rollout(noise=self.noise(300000) * 4)
+        self.assertGreater(path.stat().st_size, 20 << 20)
+        for one in [path] + ([Path(str(path) + ".zst")] if zstd_available() else []):
+            with self.subTest(one.suffix):
+                if one is not path:
+                    one.write_bytes(zstd_compress(path.read_bytes()))
+                self.assertLess(self.peak(lambda: self.assertEqual(len(self.read_codex(one).events), 2)), 8 << 20)
+
+    def test_a_line_longer_than_the_limit_is_not_collected_first(self):
+        path = self.rollout(extra=[self.record("world_state", state="x" * (20 << 20))])
+        self.limits(1 << 20)
+        with self.assertRaisesRegex(SyncError, "exceeds the 1 MiB read limit"):
+            self.read_codex(path)
+        self.assertLess(self.peak(lambda: self.assertRaises(SyncError, self.read_codex, path)), 8 << 20)
+
+    def peak(self, action):
+        action()  # imports
+        tracemalloc.start()
+        try:
+            action()
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    def test_blocks_may_end_anywhere(self):
+        path = self.base / "blocks.jsonl"
+        damaged = b"\xef\xbb\xbf" + '{"a":"漢字\\n\u2028"}\r\n\n{"b":1}{"c":2}\n{"d":"cut\n{"e":3}\n{"f":"漢'.encode("utf-8")[:-1]
+        for content in (damaged, b'{"a":1}', b"\n\n", b""):
+            path.write_bytes(content)
+            expected = read_records(path)
+            for size in (1, 2, 3, 7):
+                with self.subTest(content=content, size=size), mock.patch.object(io_module, "BLOCK", size):
+                    self.assertEqual(read_records(path), expected)
+        self.assertEqual(expected, ([], [], hashlib.sha256(b"").hexdigest()))
+        path.write_bytes(b'{"a":1}\n\xef\xbb\xbf{"b":1}\n')  # a byte order mark is one only at the start
+        self.assertEqual(read_records(path)[:2], ([{"a": 1}, {"b": 1}], ["torn record at line 2 dropped; its complete successor was kept"]))
+
+    def while_reading(self, path, change):
+        """Read path in small blocks, with change() run after the first."""
+        blocks = io_module.plain_blocks
+
+        def changing(stream):
+            for number, block in enumerate(blocks(stream)):
+                yield block
+                if number == 0:
+                    change()
+
+        with mock.patch.object(io_module, "BLOCK", 64), mock.patch.object(io_module, "plain_blocks", changing):
+            return read_records(path)
+
+    def test_a_growing_file_is_read_up_to_its_size_at_open(self):
+        path = self.base / "growing.jsonl"
+        content = b"".join(line("user", number) + b"\n" for number in range(20))
+        path.write_bytes(content)
+
+        def append():
+            with path.open("ab") as handle:
+                handle.write(line("user", 20) + b"\n" + b'{"type":"half')
+
+        records, issues, sha = self.while_reading(path, append)
+        self.assertEqual(([record["n"] for record in records], issues, sha), (list(range(20)), [], hashlib.sha256(content).hexdigest()))
+
+    def test_a_file_rewritten_while_it_is_read_is_reported_as_that(self):
+        path = self.base / "rewritten.jsonl"
+        content = b"".join(line("user", number) + b"\n" for number in range(20))
+        # Malformed or ended where the reading goes on.
+        for replacement in (b"@" * (len(content) - 1) + b"\n", b"@" * 100 + b"\n", b'{"other":1}\n'):
+            path.write_bytes(content)
+
+            def rewrite():
+                path.write_bytes(replacement)
+                os.utime(path, ns=(1, 1))  # whatever the clock's resolution
+
+            with self.subTest(replacement=replacement[:9]), self.assertRaisesRegex(SyncError, "changed while reading; retry"):
+                self.while_reading(path, rewrite)
+        # Cut off while it was read, and longer again by the time it is checked.
+        path.write_bytes(content)
+        start = content[:content.index(b"\n") + 1]
+        with mock.patch.object(io_module, "plain_blocks", lambda stream: (block for block in [start])), \
+                self.assertRaisesRegex(SyncError, "changed while reading; retry"):
+            read_records(path)
+
+    def test_every_zstd_decoder_streams(self):
+        path = compress(self.rollout(noise=self.noise(1 << 20)))
+        expected = outcome(self.read_codex(path))
+        self.assertEqual(expected[-1], ["Ask 1", "Answer 1"])
+        with mock.patch.dict(sys.modules, {"compression": None, "compression.zstd": None, "zstandard": None}):
+            if find_program("zstd") is None:
+                self.skipTest("no zstd command")
+            self.assertEqual(outcome(self.read_codex(path)), expected)
+            path.write_bytes(path.read_bytes()[:-9])
+            with self.assertRaisesRegex(SyncError, "cannot decompress"):
+                self.read_codex(path)
+
+    def test_inherited_history_counts_by_what_is_kept_too(self):
+        noise = self.noise()
+        first = self.rollout(noise=noise)
+        second = self.rollout(FORK, position(first), noise)
+        third = self.rollout(SECOND, position(second), noise)
+        kept = [sum(len(record) + 1 for record in path.read_bytes().splitlines() if b"{x}" not in record) for path in (first, second, third)]
+        sizes = [path.stat().st_size for path in (first, second, third)]
+        everything = ["Ask 1", "Answer 1", "Ask 3", "Answer 3", "Ask 4", "Answer 4"]
+        for limits, texts, issues in (((sum(kept), sum(sizes[:2])), everything, []),
+                                      ((sum(kept) - 1, sum(sizes)), everything[2:], [INHERITED_TOO_LARGE]),
+                                      ((sum(kept), sum(sizes[:2]) - 1), everything[2:], [INHERITED_FILES_TOO_LARGE])):
+            with self.subTest(limits=limits):
+                self.limits(*limits)
+                session = self.read_codex(third)
+                self.assertEqual(([event.text for event in session.events], session.issues), (texts, issues))
+        if zstd_available():
+            self.limits(sum(kept), sum(sizes))
+            compress(first)
+            self.assertEqual([event.text for event in self.read_codex(third).events], everything)
 
 
 if __name__ == "__main__":
