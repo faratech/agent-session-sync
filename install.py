@@ -17,6 +17,7 @@ Only Python 3.8+ is required. The installer
 Machines that only use the CLI get new code and no new automation.
 """
 import argparse
+import http.client
 import io
 import json
 import os
@@ -28,6 +29,7 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -57,7 +59,7 @@ def resolve(ref):
     """Branch or tag -> commit; raw branch URLs can be served minutes stale."""
     if SHA.match(ref):
         return ref
-    sha = json.loads(fetch(API + "/commits/" + ref, timeout=20).decode("utf-8")).get("sha", "")
+    sha = json.loads(fetch(API + "/commits/" + urllib.parse.quote(ref, safe="/"), timeout=20).decode("utf-8")).get("sha", "")
     if not SHA.match(sha):
         raise OSError("cannot resolve {} to a commit".format(ref))
     return sha
@@ -419,7 +421,7 @@ def main(argv=None):
                     stage_from(unpacked, staged)
                 finally:
                     shutil.rmtree(str(unpacked), ignore_errors=True)
-            except (OSError, urllib.error.URLError, ValueError) as exc:
+            except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError) as exc:
                 say("cannot download {}@{}: {}".format(REPO, ref, exc))
                 return 1
         try:

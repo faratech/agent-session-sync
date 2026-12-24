@@ -1,6 +1,7 @@
 """Regressions for the 2026-10-30 sweep: CLI contracts."""
 import isolation  # noqa: F401  (first: keeps tests off the real state and config)
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -76,6 +77,23 @@ class SweepCliTests(unittest.TestCase):
             status, out, err = self.run_main(self.prefix + ["update", "--quiet", "--ref", SHA])
             self.assertEqual((status, out), (3, ""))
             self.assertIn("install step failed", err)
+
+    def test_a_cut_off_installer_download_is_reported(self):
+        for error in (http.client.IncompleteRead(b"x", 10), http.client.BadStatusLine("x")):
+            with self.subTest(error=error), mock.patch("urllib.request.urlopen", side_effect=error):
+                status, out, _ = self.run_main(self.prefix + ["--json", "update", "--ref", SHA])
+                self.assertEqual(status, 1)
+                self.assertIn("cannot fetch the installer", json.loads(out)["error"])
+
+    def test_the_ref_is_quoted_when_it_is_resolved(self):
+        for ref, path in (("feature#2", "feature%232"), ("100%", "100%25"), ("my branch", "my%20branch"), ("release/2.x", "release/2.x")):
+            requested = []
+            def urlopen(request, timeout=None):
+                requested.append(request.selector)
+                raise OSError("no network")
+            with self.subTest(ref=ref), mock.patch("urllib.request.urlopen", urlopen):
+                self.assertEqual(self.run_main(self.prefix + ["update", "--ref", ref])[0], 1)
+                self.assertEqual([p.split("/commits/")[1] for p in requested], [path])
 
     @unittest.skipIf(os.name == "nt", "uses a POSIX shell script as the harness")
     def test_undecodable_version_banner_falls_back(self):

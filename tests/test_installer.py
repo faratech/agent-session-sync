@@ -1,4 +1,6 @@
 import isolation  # noqa: F401  (first: keeps tests off the real state and config)
+import contextlib
+import http.client
 import importlib.util
 import io
 import json
@@ -104,6 +106,24 @@ class ArchiveTests(unittest.TestCase):
                 installer.vet(directory)
             installer.stage_from(ROOT, Path(directory) / "tree")
             self.assertTrue(installer.vet(Path(directory) / "tree"))
+
+
+class DownloadTests(unittest.TestCase):
+    def test_a_cut_off_download_fails_cleanly_and_leaves_nothing_behind(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()) as output, \
+             mock.patch.object(installer, "fetch", side_effect=http.client.IncompleteRead(b"x", 10)):
+            for ref in ("main", "0" * 40):  # while resolving the ref, and while downloading the source
+                with self.subTest(ref=ref):
+                    self.assertEqual(installer.main(["--ref", ref, "--prefix", directory]), 1)
+                    self.assertIn("cannot download faratech/agent-session-sync@" + ref, output.getvalue())
+                    self.assertEqual(os.listdir(directory), [])
+
+    def test_the_ref_is_quoted_when_it_is_resolved(self):
+        answer = json.dumps({"sha": "0" * 40}).encode("utf-8")
+        with mock.patch.object(installer, "fetch", return_value=answer) as fetch:
+            for ref, path in (("feature#2", "feature%232"), ("100%", "100%25"), ("release/2.x", "release/2.x")):
+                self.assertEqual(installer.resolve(ref), "0" * 40)
+                self.assertEqual(fetch.call_args[0][0], installer.API + "/commits/" + path)
 
 
 class DetectionTests(unittest.TestCase):

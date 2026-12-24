@@ -1032,7 +1032,9 @@ def run_locked(args, adapters, config, directory, wait=0):
 
 def update(args):
     """Run the published installer at a pinned commit; it updates code and automation in place."""
+    import http.client
     import tempfile
+    import urllib.parse
     import urllib.request
     if args.memories:
         # The installer refreshes the automation already in place; it never adds any.
@@ -1044,10 +1046,10 @@ def update(args):
         with urllib.request.urlopen(request, timeout=60) as response:
             return response.read()
     try:
-        sha = args.ref if re.fullmatch(r"[0-9a-f]{40}", args.ref) else json.loads(fetch("https://api.github.com/repos/{}/commits/{}".format(repo, args.ref)))["sha"]
+        sha = args.ref if re.fullmatch(r"[0-9a-f]{40}", args.ref) else json.loads(fetch("https://api.github.com/repos/{}/commits/{}".format(repo, urllib.parse.quote(args.ref, safe="/"))))["sha"]
         source = fetch("https://raw.githubusercontent.com/{}/{}/install.py".format(repo, sha))
         compile(source, "install.py", "exec")
-    except (OSError, ValueError, KeyError, SyntaxError) as exc:
+    except (OSError, ValueError, KeyError, SyntaxError, http.client.HTTPException) as exc:
         raise SyncError("cannot fetch the installer for {}: {}".format(args.ref, exc))
     if b'"""agent-session-sync installer' not in source:
         raise SyncError("the fetched installer is not this project's installer")
