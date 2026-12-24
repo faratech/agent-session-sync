@@ -152,21 +152,40 @@ def detect(tree, state_dir=None):
         from agent_session_sync import automation, discovery, legacy, ownership
     finally:
         sys.path.pop(0)
-    directory = Path(state_dir).expanduser() if state_dir else discovery.state_dir()
-    found = {"scheduler": False, "hooks": False, "memories": False, "state_dir": directory,
-             "captured": directory / "automation-config.json", "checkouts": set()}
+    found = {"scheduler": False, "hooks": False, "memories": False, "checkouts": set()}
+    named = {ownership.SESSION: {}, ownership.MEMORY: {}}  # state directories, with where each was seen
 
-    def note(command):
+    def note(command, place):
         owner = ownership.command_owner(command)
         if owner is None:
             return None
+        words = _owned_words(command, ownership)
         # A command running a script inside a git checkout of this repo is a developer install.
-        for token in (command if isinstance(command, list) else _split(command)):
+        for token in words:
             if token.endswith(("agent-session-sync.py", "memory-sync.py")):
                 checkout = _checkout(Path(token).parent)
                 if checkout:
                     found["checkouts"].add(str(checkout))
+        # PowerShell doubles apostrophes, which would read as another path; Copilot's bash
+        # command beside it names the same directory.
+        value = None if words[0] == "&" else _state_option(words)
+        if value:
+            path = Path(value).expanduser()
+            named[owner].setdefault(Path(os.path.realpath(str(path))), (path, place))
         return owner
+
+    def scan(paths):
+        for path in sorted(paths):
+            try:
+                document = json.loads(path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            for command in _commands(document):
+                owner = note(command, str(path))
+                if owner == ownership.SESSION:
+                    found["hooks"] = True
+                elif owner == ownership.MEMORY:
+                    found["memories"] = True
 
     if WINDOWS:
         for spec, key in ((legacy.session_spec(), "scheduler"), (legacy.memory_spec(), "memories")):
@@ -175,38 +194,56 @@ def detect(tree, state_dir=None):
         for line in legacy._crontab_read():
             owner = ownership.cron_owner(line)
             if owner and not line.strip().startswith("#"):
-                fields = line.split(None, 5)
-                note(fields[5] if len(fields) == 6 else line)
+                command = line.split(None, 1 if line.lstrip().startswith("@") else 5)[-1]
+                note(command.replace("\\%", "%"), "crontab")  # cron's own escape
                 found["scheduler" if owner == ownership.SESSION else "memories"] = True
-    settings = {Path(discovery.default_homes()["claude"]) / "settings.json"}
-    try:
-        settings.update(Path(a.options["settings"]) for a in automation.recorded_adapters(directory))
-    except Exception:  # an unreadable record must not block an update
-        pass
+    claude = Path(discovery.default_homes()["claude"]) / "settings.json"
     agy = Path.home() / ".gemini/config/hooks.json"
     copilot = Path(discovery.default_homes()["copilot"]) / "hooks/agent-session-sync.json"
     muse = Path(os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")) / "muse/settings.json"
-    settings.update((agy, copilot, muse))
-    for path in settings:
-        try:
-            document = json.loads(path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            continue
-        for command in _commands(document):
-            owner = note(command)
-            if owner == ownership.SESSION:
-                found["hooks"] = True
-            elif owner == ownership.MEMORY:
-                found["memories"] = True
+    settings = {claude, agy, copilot, muse}
+    scan(settings)
+    # The automation keeps the directory its own commands name: the environment of this
+    # shell can differ from the one that installed it.
+    directories = list((named[ownership.SESSION] or named[ownership.MEMORY]).values())
+    found["ambiguous"], found["assumed"] = [], False
+    if state_dir:
+        directory = Path(state_dir).expanduser()
+    elif len(directories) == 1 and directories[0][0].is_absolute():
+        directory = directories[0][0]
+    else:
+        directory = discovery.state_dir()
+        found["ambiguous"] = directories
+        # Task Scheduler is asked only whether the task exists, not what it runs.
+        found["assumed"] = WINDOWS and not directories and (found["scheduler"] or found["memories"])
+    found.update(state_dir=directory, captured=directory / "automation-config.json")
+    try:
+        recorded = {Path(a.options["settings"]) for a in automation.recorded_adapters(directory)}
+    except Exception:  # an unreadable record must not block an update
+        recorded = set()
+    scan(recorded - settings)
     return found
 
 
-def _split(command):
-    try:
-        import shlex
-        return shlex.split(command, posix=not WINDOWS)
-    except ValueError:
-        return command.split()
+def _owned_words(command, ownership):
+    """The words of an installed command, split the way this platform wrote it."""
+    if isinstance(command, list):
+        return command
+    candidates = ownership._words(command)
+    if WINDOWS:
+        candidates.reverse()  # POSIX splitting would turn \\server\share into \server\share
+    return next(words for words in candidates if ownership.command_owner(words))
+
+
+def _state_option(words):
+    """The --state-dir of a command; the last one counts, as in the CLI."""
+    value = None
+    for index, word in enumerate(words):
+        if word == "--state-dir" and index + 1 < len(words):
+            value = words[index + 1]
+        elif word.startswith("--state-dir="):
+            value = word.split("=", 1)[1]
+    return value
 
 
 def _commands(value):
@@ -387,7 +424,16 @@ def main(argv=None):
             return 1
         say("version: " + version)
         found = detect(staged, args.state_dir)
+        if found["ambiguous"] and not args.no_automation and (args.managed or not found["checkouts"]):
+            say("cannot tell which state directory the existing automation uses. Its commands name:")
+            for directory, place in found["ambiguous"]:
+                say("  {} ({})".format(directory, place))
+            say("Nothing was changed. Rerun with --state-dir PATH for the one to keep, or remove an entry left by an older install.")
+            return 1
         say("existing automation: scheduler={scheduler} hooks={hooks} memories={memories} (state {state_dir})".format(**found))
+        if found["assumed"]:
+            say("note: no hook names the state directory of the scheduled task; if it was installed with another one, "
+                "rerun with --state-dir PATH.")
         for checkout in sorted(found["checkouts"]):
             say("note: automation runs from the checkout {}; update it with `git pull` there.".format(checkout))
         if found["checkouts"] and not args.managed:

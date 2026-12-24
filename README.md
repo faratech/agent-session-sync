@@ -40,7 +40,12 @@ agent-session-sync update                # v2 installs; --ref and --dry-run work
 The installer detects the automation already in place (v1 or v2 cron lines,
 scheduled tasks, harness hooks, the memory companion) and re-points exactly that
 automation at the new code, keeping its state directory and captured
-configuration. Machines that only use the CLI get new code and no automation.
+configuration. The state directory is the one the installed commands name, even
+when the environment now points elsewhere. If they name more than one, the
+installer lists them, changes nothing, and asks for `--state-dir PATH`. On
+Windows it cannot read the directory from a scheduled task; without hooks, pass
+`--state-dir` if you installed with one.
+Machines that only use the CLI get new code and no automation.
 Automation that runs from a git checkout of this repository is left alone (update
 it with `git pull`); `--managed` moves it to the managed install. v1's own
 `--update` cannot install v2; run the installer once on those machines.

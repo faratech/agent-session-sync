@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -105,6 +106,76 @@ class ArchiveTests(unittest.TestCase):
             self.assertTrue(installer.vet(Path(directory) / "tree"))
 
 
+class DetectionTests(unittest.TestCase):
+    """detect() on synthetic settings, with no crontab or scheduled task to read."""
+
+    def detect(self, home, commands, tasks=False, windows=False):
+        settings = Path(home) / ".claude/settings.json"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [dict(type="command", **c) for c in commands]}]}}), encoding="utf-8")
+        environment = {"HOME": str(home), "USERPROFILE": str(home), "XDG_CONFIG_HOME": str(Path(home) / "config"),
+                       "AGENT_SESSION_SYNC_STATE_DIR": str(Path(home) / "from-environment"),
+                       "CLAUDE_CONFIG_DIR": str(settings.parent), "COPILOT_HOME": str(Path(home) / "copilot")}
+        modules = {name: module for name, module in sys.modules.items() if name.partition(".")[0] == "agent_session_sync"}
+        try:
+            with mock.patch.dict(os.environ, environment), mock.patch.object(installer.shutil, "which", return_value=None), \
+                 mock.patch.object(installer, "WINDOWS", windows), \
+                 mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0 if tasks else 1, "", "")):
+                return installer.detect(ROOT)
+        finally:
+            # detect() loads the new tree's package; the other tests keep the one they imported.
+            for name in [n for n in sys.modules if n.partition(".")[0] == "agent_session_sync"]:
+                del sys.modules[name]
+            sys.modules.update(modules)
+
+    def test_state_directory_is_read_from_quoted_windows_commands(self):
+        from agent_session_sync import ownership
+        from agent_session_sync.automation import shell_command
+        for directory in ("C:\\state dir\\sync", "D:\\sync", "\\\\server\\share\\sync"):
+            argv = ["C:\\Program Files\\Python\\python.exe", "C:\\tools\\agent-session-sync.py", "--state-dir", directory, "hook"]
+            for command in (shell_command(argv, windows=True), shell_command(argv, windows=False), argv):
+                with self.subTest(command=command), mock.patch.object(installer, "WINDOWS", True):
+                    words = installer._owned_words(command, ownership)
+                    self.assertEqual(words[1], argv[1])
+                    self.assertEqual(installer._state_option(words), directory)
+        self.assertEqual(installer._state_option(["x", "--state-dir=/a", "--state-dir", "/b"]), "/b")
+        self.assertIsNone(installer._state_option(["x", "--quiet", "--state-dir"]))
+
+    def test_checkout_is_recognized_in_a_quoted_windows_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory).resolve() / "check out"
+            (checkout / ".git").mkdir(parents=True)
+            (checkout / ".git/config").write_text("[remote]\n url = https://github.com/faratech/agent-session-sync\n")
+            command = '"python.exe" "{}" "hook"'.format(checkout / "agent-session-sync.py")
+            found = self.detect(directory, [{"command": command}], windows=True)
+            self.assertEqual(found["checkouts"], {str(checkout)})
+
+    def test_copilot_powershell_text_does_not_name_a_second_directory(self):
+        from agent_session_sync.automation import shell_command
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "o'brien"
+            argv = ["python3", "/opt/agent-session-sync.py", "--state-dir", str(state), "hook"]
+            found = self.detect(directory, [{"bash": shell_command(argv, windows=False), "powershell": shell_command(argv, powershell=True)}])
+            self.assertEqual((found["state_dir"], found["ambiguous"], found["hooks"]), (state, [], True))
+
+    def test_relative_directory_is_not_guessed(self):
+        # The shell expanded it, relative to a directory or variable the installer does not know.
+        with tempfile.TemporaryDirectory() as directory:
+            found = self.detect(directory, [{"command": "python3 /opt/agent-session-sync.py --state-dir $SYNC_ROOT/state hook"}])
+            self.assertEqual([str(path) for path, _ in found["ambiguous"]], [str(Path("$SYNC_ROOT/state"))])
+
+    def test_scheduled_task_without_hooks_is_reported_as_a_guess(self):
+        from agent_session_sync.automation import shell_command
+        with tempfile.TemporaryDirectory() as directory:
+            found = self.detect(directory, [], tasks=True, windows=True)
+            self.assertTrue(found["scheduler"] and found["assumed"])
+            self.assertEqual(found["state_dir"], Path(directory) / "from-environment")
+            command = shell_command(["python.exe", "agent-session-sync.py", "--state-dir", str(Path(directory) / "named"), "hook"], windows=True)
+            found = self.detect(directory, [{"command": command}], tasks=True, windows=True)
+            self.assertFalse(found["assumed"])
+            self.assertEqual(found["state_dir"], Path(directory) / "named")
+
+
 @unittest.skipUnless(os.name == "nt", "requires Windows ACLs")
 class WindowsInheritanceTests(unittest.TestCase):
     def test_install_and_update_inherit_prefix_permissions(self):
@@ -198,6 +269,66 @@ class UpdateInPlaceTests(unittest.TestCase):
         launcher = self.home / ".local/bin/agent-session-sync"
         self.assertEqual(subprocess.run([str(launcher), "--version"], env=self.env, capture_output=True, text=True).stdout.strip(),
                          installer.vet(ROOT))
+
+    def custom_install(self, state):
+        """Automation installed with --state-dir and routes, from a shell that named neither since."""
+        del self.env["AGENT_SESSION_SYNC_STATE_DIR"]
+        self.env["XDG_STATE_HOME"] = str(self.base / "elsewhere")
+        config = self.base / "my.json"
+        config.write_text(json.dumps({"routes": [{"from": "codex", "to": "claude"}], "retention_days": 9}))
+        result = subprocess.run([sys.executable, str(ROOT / "agent-session-sync.py"), "install", "--state-dir", str(state), "--config", str(config)],
+                                env=self.env, cwd=str(self.base), capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def commands(self):
+        hooks = json.loads((self.home / ".claude/settings.json").read_text())["hooks"]
+        return [h["command"] for groups in hooks.values() for g in groups for h in g["hooks"]]
+
+    def test_update_keeps_the_state_directory_and_config_of_the_installed_commands(self):
+        for name in ("custom", "with space 100%"):  # cron escapes the percent sign
+            with self.subTest(name=name):
+                self.tearDown()
+                self.setUp()
+                state = self.base / name
+                self.custom_install(state)
+                output = self.install("--managed")
+                self.assertIn("(state {})".format(state), output)
+                current = str(self.home / ".local/share/agent-session-sync/current/agent-session-sync.py")
+                line = [line for line in self.crontab.read_text().splitlines() if not line.startswith("#")]
+                self.assertEqual(len(line), 1)
+                commands = self.commands() + [line[0].split(None, 5)[5].replace("\\%", "%")]
+                self.assertEqual(len(commands), 3)
+                for command in commands:
+                    words = shlex.split(command)
+                    self.assertEqual(words[1], current)
+                    self.assertEqual(words[words.index("--state-dir") + 1], str(state))
+                    self.assertEqual(words[words.index("--config") + 1], str(state / "automation-config.json"))
+                saved = json.loads((state / "automation-config.json").read_text())
+                self.assertEqual([(r["from"], r["to"]) for r in saved["routes"]], [("codex", "claude")])
+                self.assertEqual(saved["retention_days"], 9)
+                self.assertFalse((self.base / "elsewhere").exists())
+
+    def test_commands_naming_different_state_directories_stop_the_update(self):
+        state = self.base / "custom"
+        self.custom_install(state)
+        stale = self.base / "stale"
+        settings = self.home / ".claude/settings.json"
+        settings.write_text(settings.read_text().replace(str(state), str(stale)))
+        before = settings.read_text(), self.crontab.read_text()
+        for extra in ([], ["--dry-run"]):
+            result = subprocess.run([sys.executable, str(ROOT / "install.py"), "--source", str(ROOT), "--managed"] + extra,
+                                    env=self.env, cwd=str(self.base), capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            for expected in ("{} (crontab)".format(state), "{} ({})".format(stale, settings), "--state-dir"):
+                self.assertIn(expected, result.stdout)
+            self.assertEqual(list((self.home / ".local/share/agent-session-sync").iterdir()), [])
+        self.assertEqual((settings.read_text(), self.crontab.read_text()), before)
+        # Code alone does not need the directory, and naming it settles the question.
+        self.install("--managed", "--no-automation")
+        self.assertEqual((settings.read_text(), self.crontab.read_text()), before)
+        self.install("--managed", "--state-dir", str(state))
+        self.assertTrue(all(str(state) in command and str(stale) not in command for command in self.commands()))
+        self.install("--managed")
 
     def test_cli_only_machines_get_no_new_automation(self):
         self.assertIn("no automation found", self.install())
