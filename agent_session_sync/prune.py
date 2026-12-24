@@ -10,7 +10,8 @@ nothing can use any more, and keeps:
   next sync checks it with Engine.complete(), so deleting it would re-render;
 - every transfer a conversation was continued from: Engine.lineage() rebuilds a
   continuation from the parent archive its transfer pins;
-- every transfer an inbox pointer names;
+- every transfer an inbox pointer names, or whose context a start hook gave a session that was
+  active inside the retention window;
 - the newest snapshot of every conversation, so each conversation keeps one
   portable archive;
 - inside the retention window, everything written in the last SETTLE_SECONDS
@@ -25,19 +26,25 @@ Each revision is also imported into native destinations as a separate session, s
 superseded imports nobody resumed are removed from Claude and Codex history too
 (native_copies): never the newest import of a route, never one whose bytes changed.
 
+Files are identified by their conversation and revision (or transfer), never by the absolute
+path the ledger recorded, so a state directory that was moved or is reached through a symlink
+keeps what it must.
+
 Images a version 2 archive stores in archives/blobs are removed once no remaining
 archive references them and they are older than SETTLE_SECONDS, so a blob a sync
 has just written for an archive it has not written yet is never collected.
 """
+import contextlib
 import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import time
 from pathlib import Path
 
 from .blobs import BLOB_DIR, references_from_file
-from .io import SyncError, frame_content_size, read_zstd, zstd_decompress
+from .io import TEMPORARY_PREFIX, SyncError, frame_content_size, read_zstd, zstd_decompress
 from .store import lineage_summary, load_document
 
 DEFAULT_RETENTION_DAYS = 3
@@ -71,6 +78,40 @@ def _freed(path):
     return stat.st_size if stat.st_nlink <= 1 else 0
 
 
+class _WouldFree:
+    """_freed for a dry run: a file shared by several links (a transcript in its archive and
+    handoff folders) is released with the last link the real run would remove."""
+    def __init__(self):
+        self.seen = {}
+
+    def __call__(self, path):
+        try:
+            stat = Path(path).stat()
+        except OSError:
+            return 0
+        if stat.st_nlink <= 1:
+            return stat.st_size
+        key = (stat.st_dev, stat.st_ino)
+        self.seen[key] = self.seen.get(key, 0) + 1
+        return stat.st_size if self.seen[key] == stat.st_nlink else 0
+
+
+def _unlink(path):
+    """Whether path is gone: one file that cannot be removed (a lock, permissions) must not stop retention."""
+    try:
+        Path(path).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    return True
+
+
+def _snapshot(archive):
+    """(conversation folder, revision file): what identifies an archive wherever the state directory is."""
+    return Path(archive).parts[-2:]
+
+
 def _baseline(provenance, transfer):
     value = provenance.get("baseline_count")
     if isinstance(value, int):
@@ -94,12 +135,26 @@ def live_transfers(store, directory):
             continue
         if not isinstance(item, dict):
             continue
+        item = store.located(item)
         transfers[transfer_id] = item
         route = (source_key, destination)
         routes[transfer_id] = route
         if route not in latest or rowid > latest[route][0]:
             latest[route] = (rowid, transfer_id)
     keep = {transfer_id for _, transfer_id in latest.values()}
+    # Handoffs the ledger does not know (it was lost or replaced) still name their archive and import
+    # in their manifest, and an import continued from one is rebuilt from that archive.
+    folders = directory / "handoffs"
+    for folder in folders.iterdir() if folders.is_dir() else ():
+        if folder.name in transfers:
+            continue
+        try:
+            item = json.loads((folder / "manifest.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(item, dict) and item.get("id") == folder.name:
+            transfers[folder.name] = store.located(item)
+            routes[folder.name] = (str(item.get("source_key")), str(item.get("destination")))
     backfill = []
     for key, summary in store.db.execute("SELECT key, lineage FROM sessions").fetchall():
         try:
@@ -166,6 +221,7 @@ def native_copies(store, settle, harnesses, cutoff=None, gone=()):
             continue
         if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item[k] for k in ("target", "target_sha", "native_id")):
             continue
+        item = store.located(item)
         route = (source_key, destination)
         items.append((rowid, route, str(destination).split("@", 1)[0], item))
         # Only a finished import supersedes others: an interrupted newer one may never exist.
@@ -218,7 +274,43 @@ def native_copies(store, settle, harnesses, cutoff=None, gone=()):
                 continue
         except (OSError, SyncError):
             continue
-        yield path, stat, harness, route[1], item["native_id"]
+        yield path, stat, harness, route[1], item["native_id"], stored, dict(item, source_key=route[0])
+
+
+def still_superseded(directory, copy):
+    """Whether a Codex copy that native_copies found under the sync lock may still go, now that the
+    lock is released: its file is untouched and still holds only the import, and its revision has
+    not become the newest of its route again. Reads the index without the lock; any doubt keeps it."""
+    path, stat, _, destination, _, stored, item = copy
+    try:
+        now = stored.stat()
+        if (now.st_mtime_ns, now.st_size) != (stat.st_mtime_ns, stat.st_size) or not unchanged(stored, item):
+            return False
+        index = (Path(directory).absolute() / "sessions.sqlite3").as_uri() + "?mode=ro"
+        with contextlib.closing(sqlite3.connect(index, uri=True, timeout=5)) as db:
+            for (document,) in db.execute("SELECT document FROM transfers WHERE source_key=? AND destination=? "
+                                          "ORDER BY rowid DESC", (item["source_key"], destination)):
+                newest = json.loads(document)
+                if newest.get("state") == "complete":
+                    return newest.get("id") != item["id"] and (newest.get("source_revision") != item.get("source_revision")
+                                                               or newest.get("renderer_version") != item.get("renderer_version"))
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, SyncError, sqlite3.Error):
+        pass
+    return False
+
+
+def delete_codex_copies(directory, copies, delete, report):
+    """Remove the superseded Codex imports prune collected (its codex_copies), without the sync lock:
+    each `codex delete` takes seconds, and a batch would keep starting sessions from their context.
+    Every check is repeated right before each delete. One that is skipped is found by the next prune."""
+    for copy in copies:
+        path, stat, _, destination, native_id, _, _ = copy
+        if not still_superseded(directory, copy) or not delete(destination, native_id, path) \
+                or path.exists() or Path(str(path) + ".zst").exists():
+            continue
+        report["native_copies_removed"] += 1
+        report["native_bytes_freed"] += stat.st_size
+        report["bytes_freed"] += stat.st_size
 
 
 def compressed_duplicates(store, settle):
@@ -367,12 +459,29 @@ def native_from(config):
     return ()
 
 
-def prune(store, directory, retention_days=DEFAULT_RETENTION_DAYS, dry_run=False, now=None, native=None, delete=None):
+def bound_transfers(store, since):
+    """Transfers whose context a start hook gave to a session active at or after `since`: the
+    context tells the agent where the full transcript is, so it must stay readable."""
+    bound = set()
+    for key, transfer_id in store.db.execute("SELECT key, value FROM metadata WHERE key LIKE 'binding:%'").fetchall():
+        _, endpoint, session_id = key.split(":", 2)
+        harness, _, profile = endpoint.partition("@")
+        row = store.db.execute("SELECT source_path FROM sessions WHERE key=?",
+                               ("{}:{}:{}".format(harness, profile or "default", session_id),)).fetchone()
+        active = _mtime(row[0]) if row and row[0] else None
+        if active is not None and active >= since:
+            bound.add(transfer_id)
+    return bound
+
+
+def prune(store, directory, retention_days=DEFAULT_RETENTION_DAYS, dry_run=False, now=None, native=None, delete=None,
+          codex_copies=None):
     """Delete superseded snapshots and handoff folders older than retention_days, and
     superseded native imports in the `native` destination harnesses.
 
     delete(destination, native_id, path) -> bool removes a Codex import through Codex itself;
-    without it Codex copies are left in place.
+    without it Codex copies are left in place. With a codex_copies list, they are added to it
+    instead, for delete_codex_copies to remove once the caller has released the sync lock.
     """
     if retention_days is None or retention_days < 0:
         raise ValueError("retention_days must be zero or more")
@@ -415,12 +524,14 @@ def prune(store, directory, retention_days=DEFAULT_RETENTION_DAYS, dry_run=False
         return bool(top) and item.get("source_revision") == top[0] and item.get("renderer_version") != top[1]
     recent.update(t for t, item in transfers.items() if item.get("explicit") or item.get("note") or rendered_earlier(t, item)
                   if (_mtime(directory / "handoffs" / t / "manifest.json") or 0) >= cutoff)
-    pinned = {os.path.normpath(transfers[t]["archive"]) for t in keep | recent
-              if t in transfers and transfers[t].get("archive")}
+    recent |= bound_transfers(store, cutoff)
+    pinned = {_snapshot(transfers[t]["archive"]) for t in keep | recent
+              if t in transfers and isinstance(transfers[t].get("archive"), str)}
+    freed = _WouldFree() if dry_run else _freed
     report = {"retention_days": retention_days, "dry_run": dry_run, "kept_transfers": len(keep),
               "handoffs_removed": 0, "archives_removed": 0, "blobs_removed": 0, "blob_bytes_freed": 0, "bytes_freed": 0,
               "native_copies_removed": 0, "native_bytes_freed": 0, "index_rows_forgotten": forgotten,
-              "compressed_duplicates_removed": 0}
+              "compressed_duplicates_removed": 0, "temporary_files_removed": 0}
 
     removed_twins = set()
     if "codex" in (DEFAULT_NATIVE_HARNESSES if native is None else native):
@@ -434,8 +545,12 @@ def prune(store, directory, retention_days=DEFAULT_RETENTION_DAYS, dry_run=False
             report["compressed_duplicates_removed"] += 1
 
     # A dry run sees the twins it would remove as removed, so it reports what a real run does.
-    for path, stat, harness, destination, native_id in native_copies(store, settle, DEFAULT_NATIVE_HARNESSES if native is None else native,
-                                                                      cutoff, removed_twins if dry_run else ()):
+    for copy in native_copies(store, settle, DEFAULT_NATIVE_HARNESSES if native is None else native,
+                              cutoff, removed_twins if dry_run else ()):
+        path, stat, harness, destination, native_id = copy[:5]
+        if harness == "codex" and codex_copies is not None and not dry_run:
+            codex_copies.append(copy)
+            continue
         if harness == "codex" and delete is None:
             continue
         if dry_run and harness == "codex" and not delete(destination, native_id, path, check=True, gone=removed_twins):
@@ -445,14 +560,8 @@ def prune(store, directory, retention_days=DEFAULT_RETENTION_DAYS, dry_run=False
                 # Codex's own deletion also removes the session from its thread index.
                 if not delete(destination, native_id, path) or path.exists() or Path(str(path) + ".zst").exists():
                     continue
-            else:
-                try:
-                    path.unlink()
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    # One copy that cannot go (permissions, a lock) must not stop retention.
-                    continue
+            elif not _unlink(path):
+                continue
         report["native_copies_removed"] += 1
         report["native_bytes_freed"] += stat.st_size
         report["bytes_freed"] += stat.st_size
@@ -465,10 +574,13 @@ def prune(store, directory, retention_days=DEFAULT_RETENTION_DAYS, dry_run=False
             written = _mtime(folder / "manifest.json") or _mtime(folder)
             if written is None or written >= settle:
                 continue
-            report["bytes_freed"] += sum(_freed(p) for p in folder.rglob("*") if p.is_file())
-            report["handoffs_removed"] += 1
+            size = sum(freed(p) for p in folder.rglob("*") if p.is_file())
             if not dry_run:
                 shutil.rmtree(folder, ignore_errors=True)
+                if folder.exists():
+                    continue
+            report["bytes_freed"] += size
+            report["handoffs_removed"] += 1
 
     archives = directory / "archives"
     removed = set()
@@ -481,23 +593,37 @@ def prune(store, directory, retention_days=DEFAULT_RETENTION_DAYS, dry_run=False
                 continue
             newest = max(snapshots, key=lambda p: (_mtime(p) or 0, p.name))
             for snapshot in snapshots:
-                if snapshot == newest or os.path.normpath(str(snapshot)) in pinned:
+                if snapshot == newest or _snapshot(snapshot) in pinned:
                     continue
                 written = _mtime(snapshot)
                 if written is None or written >= settle:
                     continue
                 readable = snapshot.with_suffix(".md")
-                report["bytes_freed"] += _freed(snapshot) + _freed(readable)
+                size = freed(snapshot) + freed(readable)
+                # The .json goes last: it is what the next prune finds, should the .md be locked.
+                if not dry_run and not (_unlink(readable) and _unlink(snapshot)):
+                    continue
+                report["bytes_freed"] += size
                 report["archives_removed"] += 1
                 removed.add(snapshot)
-                if not dry_run:
-                    for path in (snapshot, readable):
-                        try:
-                            path.unlink()
-                        except FileNotFoundError:
-                            pass
         collect_blobs(archives, removed, settle, dry_run, report)
+    remove_temporaries(directory, settle, dry_run, report)
     return report
+
+
+def remove_temporaries(directory, settle, dry_run, report):
+    """Remove what an interrupted write left beside its destination (see io.atomic_write). Every
+    writer in the state directory holds the sync lock, as prune's caller does, or is long done."""
+    for pattern in ("", "archives/*/", "handoffs/*/", "inbox/*/*/"):
+        for path in directory.glob(pattern + TEMPORARY_PREFIX + "*"):
+            written = _mtime(path)
+            if written is None or written >= settle or not path.is_file():
+                continue
+            size = _freed(path)
+            if not dry_run and not _unlink(path):
+                continue
+            report["temporary_files_removed"] += 1
+            report["bytes_freed"] += size
 
 
 def collect_blobs(archives, removed, settle, dry_run, report):
@@ -523,14 +649,11 @@ def collect_blobs(archives, removed, settle, dry_run, report):
         if written is None or written >= settle:
             continue
         size = _freed(blob)
+        if not dry_run and not _unlink(blob):
+            continue
         report["blobs_removed"] += 1
         report["blob_bytes_freed"] += size
         report["bytes_freed"] += size
-        if not dry_run:
-            try:
-                blob.unlink()
-            except FileNotFoundError:
-                pass
 
 
 def due(store, now=None, interval=PRUNE_INTERVAL_SECONDS):

@@ -200,6 +200,8 @@ def has_takeable(directory):
 class Store:
     def __init__(self, directory, dry_run=False):
         self.directory = Path(directory)
+        # Prefix of every path recorded for this directory (see located).
+        self.root = str(self.directory.absolute()) + os.sep
         self.dry_run = dry_run
         path = self.directory / "sessions.sqlite3"
         if dry_run:
@@ -295,8 +297,11 @@ class Store:
             CREATE INDEX IF NOT EXISTS sessions_imported ON sessions(imported) WHERE imported=1;
             CREATE INDEX IF NOT EXISTS transfers_route ON transfers(source_key, destination);
         """)
-        self.db.execute("PRAGMA user_version=" + str(INDEX_VERSION))
-        self.db.execute("PRAGMA application_id=" + str(APPLICATION_ID))
+        # Each of these commits a write even when it changes nothing, so only a new or upgraded index gets them.
+        if version != INDEX_VERSION:
+            self.db.execute("PRAGMA user_version=" + str(INDEX_VERSION))
+        if application_id != APPLICATION_ID:
+            self.db.execute("PRAGMA application_id=" + str(APPLICATION_ID))
         self.migrate_legacy()
         self.migrate_import_namespace()
 
@@ -461,14 +466,32 @@ class Store:
         after = self.db.execute("PRAGMA page_count").fetchone()[0] * page
         return {"index_rows_compressed": rewritten, "index_bytes_before": before, "index_bytes_after": after}
 
+    def located(self, item):
+        """A ledger entry with its archive and context paths in this state directory.
+
+        Rows record absolute paths. A state directory that was moved, or is reached through a
+        symlink, still holds the same files under archives/<conversation>/ and handoffs/<transfer>/.
+        """
+        if not isinstance(item, dict):
+            return item
+        moved = {}
+        for field, folder in (("archive", "archives"), ("context", "handoffs")):
+            value = item.get(field)
+            if not isinstance(value, str) or value.startswith(self.root):
+                continue
+            parts = Path(value).parts
+            if len(parts) > 3 and parts[-3] == folder:
+                moved[field] = str(Path(self.root).joinpath(*parts[-3:]))
+        return dict(item, **moved) if moved else item
+
     def transfer(self, transfer_id):
         row = self.db.execute("SELECT document FROM transfers WHERE id=?", (transfer_id,)).fetchone()
-        return loads(row[0]) if row else None
+        return self.located(loads(row[0])) if row else None
 
     def previous(self, source_key, destination):
         row = self.db.execute("SELECT document FROM transfers WHERE source_key=? AND destination=? ORDER BY rowid DESC LIMIT 1",
                               (source_key, destination)).fetchone()
-        return loads(row[0]) if row else None
+        return self.located(loads(row[0])) if row else None
 
     def save_transfer(self, item):
         self.db.execute("INSERT OR REPLACE INTO transfers VALUES (?, ?, ?, ?)",

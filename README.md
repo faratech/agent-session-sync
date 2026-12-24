@@ -320,6 +320,8 @@ can use are removed. These are always kept:
 - any transfer a conversation was continued from (its continuation is rebuilt
   from that parent archive);
 - the transfer the current inbox pointer names;
+- any transfer whose context a start hook gave to a session that was active inside the
+  retention window;
 - the newest snapshot of every conversation;
 - every image blob a remaining archive references.
 

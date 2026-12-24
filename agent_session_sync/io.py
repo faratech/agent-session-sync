@@ -18,6 +18,8 @@ class SyncError(Exception):
 
 
 MAX_TRANSCRIPT_BYTES = 256 << 20
+# Names of files atomic_write has not finished; prune removes the ones a killed process left.
+TEMPORARY_PREFIX = ".session-sync-"
 SURROGATE_ESCAPE = re.compile(r"\\u[dD][89a-fA-F]")
 LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
@@ -637,7 +639,7 @@ def atomic_write(path, data, expected=None, replace=False):
             return digest(data)
         if not replace and (expected is None or digest(old) != expected):
             raise SyncError("refusing to overwrite unowned or continued file: {}".format(path))
-    fd, temporary = tempfile.mkstemp(prefix=".session-sync-", dir=str(path.parent))
+    fd, temporary = tempfile.mkstemp(prefix=TEMPORARY_PREFIX, dir=str(path.parent))
     try:
         try:
             os.chmod(temporary, 0o600)

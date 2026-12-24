@@ -128,6 +128,22 @@ def present(target):
     return False
 
 
+def holds_import(path, item):
+    """The file at a transfer's native target is that transfer's own import: its first record names
+    the native id, which is derived from the transfer id. Continued or not, it was not written by
+    anyone else."""
+    try:
+        with open(str(path), "rb") as stream:
+            record = json.loads(stream.readline(4 << 20))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(record, dict) or not item.get("native_id"):
+        return False
+    payload = record.get("payload")
+    named = payload.get("id") if record.get("type") == "session_meta" and isinstance(payload, dict) else record.get("sessionId")
+    return named == item["native_id"]
+
+
 def inbox_path(directory, destination, workspace):
     """The pointer to the newest context handoff for a destination and workspace."""
     return Path(directory) / "inbox" / identity(destination) / identity(normalized_workspace(workspace)) / "latest.json"
@@ -602,7 +618,9 @@ class Engine:
     def select(self, selector, project=None):
         if not isinstance(selector, str) or not selector.strip():
             raise SyncError("empty session identifier")
+        known_errors = len(self.errors)
         sessions = self.scan(days=None, force=True, selector=selector)
+        failures = self.errors[known_errors:]
         candidates = [s for s in sessions if selector in (s.key, s.native_id)]
         if not candidates:
             candidates = [s for s in sessions if prefix_match(selector, s.key, s.native_id)]
@@ -610,6 +628,9 @@ class Engine:
             known = [s for s in candidates if normalized_workspace(s.workspace) == normalized_workspace(project)]
             unknown = [s for s in candidates if not s.workspace]
             candidates = known or unknown
+        if not sessions and failures:
+            # Only transcripts matching the selector were read, so these say why it was not found.
+            raise SyncError("cannot read session {} (0 matches): {}".format(selector, "; ".join(failures)))
         if len(candidates) != 1:
             raise SyncError("{} session identifier: {} ({} matches)".format("ambiguous" if candidates else "unknown", selector, len(candidates)))
         session = candidates[0]
@@ -717,6 +738,11 @@ class Engine:
             self.store.save_transfer(item)
         continued = False
         manifest = str(Path(item["context"]).with_name("manifest.json"))
+        finished = bool(previous) and previous.get("state") == "complete"
+        if finished and item.get("target") and present(item["target"]):
+            # The import holds the text it was written with, which may differ from this rendering
+            # (it names the archive's path, and the state directory may have moved since).
+            item = dict(item, **{k: previous[k] for k in ("baseline_count", "baseline_sha", "target_size") if k in previous})
         for path, data in files.items():
             if isinstance(data, SharedArtifact):
                 atomic_share(data.source, path, data.data)
@@ -724,6 +750,8 @@ class Engine:
             if isinstance(data, Blob):
                 write_blob(path, data)
                 continue
+            if finished and path == item["context"] and Path(path).is_file():
+                continue  # sessions started from this text are recognized by it (see lineage)
             expected = None
             target = path == item.get("target")
             if target and not Path(path).exists() and present(path):
@@ -737,6 +765,7 @@ class Engine:
                 if previous and previous.get("state") == "complete" and current != previous["target_sha"]:
                     # A resumed import must remain resumable; its continuation is ingested separately.
                     continued = True
+                    item = dict(item, target_sha=previous["target_sha"])
                     continue
                 if current == item["target_sha"] or previous and current == previous.get("target_sha"):
                     # An existing native history is never rewritten: a harness can continue it at any
@@ -745,6 +774,15 @@ class Engine:
                     # environment details outside the transfer id (CLI version) changed the bytes.
                     if current != item["target_sha"]:
                         item = dict(item, target_sha=current)
+                    continue
+                if holds_import(path, item):
+                    # This transfer's import, with no finished ledger row to say what was written (the
+                    # ledger was lost, or a crash came before it was recorded). It stays as it is. Its
+                    # digest is recorded only while it holds nothing but the import; without one,
+                    # prune never removes it.
+                    from .prune import unchanged
+                    continued = not unchanged(Path(path), item)
+                    item = dict(item, target_sha="" if continued else current)
                     continue
             if path == manifest:
                 # The manifest follows the target it describes.

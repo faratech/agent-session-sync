@@ -222,9 +222,12 @@ class TransferTests(Workspace):
         before = path.read_bytes()
         engine.store.db.execute("DELETE FROM transfers")
         engine.store.db.commit()
-        with self.assertRaises(SyncError):
-            engine.handoff(source, "claude")
+        # The import names its own transfer, so the handoff is finished around it: refusing it on
+        # every sync would report the same error for good.
+        again = engine.handoff(source, "claude")
+        self.assertTrue(again["continued"])
         self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(engine.store.transfer(result["id"])["target_sha"], "", "prune never removes it")
         recovered = engine.lineage(self.adapters["claude"].read(SessionRef(result["native_id"], str(path))))
         self.assertEqual(len(recovered.events), len(source.events) + 1)
 
