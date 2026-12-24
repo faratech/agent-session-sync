@@ -201,6 +201,12 @@ Conversations still without a workspace are skipped during automatic sync; use
 `workspace_map` or an explicit `--project` handoff for them. Conversations of
 Antigravity subagents are not synced as sessions of their own.
 
+A Claude session that a program started with a prompt of its own, and in which nobody
+typed anything, is left out of automatic sync, of injected context and of the
+conversation `open` picks. `list` shows it, and `handoff` with its id still transfers
+it. Runs of `claude -p` and of SDK programs that pass on what a person asked are
+ordinary conversations.
+
 ## Configuration and additional harnesses
 
 Configuration defaults to `$XDG_CONFIG_HOME/agent-session-sync/config.json`
