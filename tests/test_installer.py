@@ -293,7 +293,7 @@ class UpdateInPlaceTests(unittest.TestCase):
                 self.custom_install(state)
                 output = self.install("--managed")
                 self.assertIn("(state {})".format(state), output)
-                current = str(self.home / ".local/share/agent-session-sync/current/agent-session-sync.py")
+                current = str(Path(os.path.realpath(str(self.home))) / ".local/share/agent-session-sync/current/agent-session-sync.py")
                 line = [line for line in self.crontab.read_text().splitlines() if not line.startswith("#")]
                 self.assertEqual(len(line), 1)
                 commands = self.commands() + [line[0].split(None, 5)[5].replace("\\%", "%")]

@@ -286,7 +286,8 @@ class Engine:
             for ref in refs:
                 try:
                     path = Path(ref.path)
-                    st = path.stat() if path.is_file() else None
+                    # Not path.is_file(): before Python 3.9 it raises on Windows for an identifier such as remote://1.
+                    st = path.stat() if os.path.isfile(ref.path) else None
                     if st and st.st_mtime < since:
                         continue
                     stamp = [st.st_mtime_ns, st.st_size, extra, cache_stamp] if st else None
