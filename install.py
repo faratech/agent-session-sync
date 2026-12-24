@@ -168,8 +168,7 @@ def detect(tree, state_dir=None):
                 checkout = _checkout(Path(token).parent)
                 if checkout:
                     found["checkouts"].add(str(checkout))
-        # PowerShell doubles apostrophes, which would read as another path; Copilot's bash
-        # command beside it names the same directory.
+        # A PowerShell line that is not in our own form can read as another path.
         value = None if words[0] == "&" else _state_option(words)
         if value:
             path = Path(value).expanduser()
@@ -236,6 +235,8 @@ def _owned_words(command, ownership):
     """The words of an installed command, split the way this platform wrote it."""
     if isinstance(command, list):
         return command
+    if re.fullmatch(r"&(?: '(?:[^']|'')*')+", command):  # our PowerShell form, which doubles apostrophes
+        return [word.replace("''", "'") for word in re.findall(r"'((?:[^']|'')*)'", command)]
     candidates = ownership._words(command)
     if WINDOWS:
         candidates.reverse()  # POSIX splitting would turn \\server\share into \server\share

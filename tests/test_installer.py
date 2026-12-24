@@ -158,9 +158,9 @@ class DetectionTests(unittest.TestCase):
     def test_state_directory_is_read_from_quoted_windows_commands(self):
         from agent_session_sync import ownership
         from agent_session_sync.automation import shell_command
-        for directory in ("C:\\state dir\\sync", "D:\\sync", "\\\\server\\share\\sync"):
+        for directory in ("C:\\state dir\\sync", "D:\\sync", "\\\\server\\share\\sync", "C:\\o'brien\\sync"):
             argv = ["C:\\Program Files\\Python\\python.exe", "C:\\tools\\agent-session-sync.py", "--state-dir", directory, "hook"]
-            for command in (shell_command(argv, windows=True), shell_command(argv, windows=False), argv):
+            for command in (shell_command(argv, windows=True), shell_command(argv, windows=False), shell_command(argv, powershell=True), argv):
                 with self.subTest(command=command), mock.patch.object(installer, "WINDOWS", True):
                     words = installer._owned_words(command, ownership)
                     self.assertEqual(words[1], argv[1])
@@ -184,6 +184,17 @@ class DetectionTests(unittest.TestCase):
             argv = ["python3", "/opt/agent-session-sync.py", "--state-dir", str(state), "hook"]
             found = self.detect(directory, [{"bash": shell_command(argv, windows=False), "powershell": shell_command(argv, powershell=True)}])
             self.assertEqual((found["state_dir"], found["ambiguous"], found["hooks"]), (state, [], True))
+
+    def test_claude_hooks_written_for_powershell_name_the_state_directory(self):
+        from agent_session_sync.automation import shell_command
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "o'brien"
+            command = shell_command(["python.exe", "agent-session-sync.py", "--state-dir", str(state), "hook"], powershell=True)
+            found = self.detect(directory, [{"command": command, "shell": "powershell"}], tasks=True, windows=True)
+            self.assertEqual((found["state_dir"], found["ambiguous"], found["assumed"]), (state, [], False))
+            # Any other PowerShell line is not read for a directory.
+            found = self.detect(directory, [{"command": command + " | Out-Null"}], tasks=True, windows=True)
+            self.assertEqual((found["ambiguous"], found["assumed"], found["hooks"]), ([], True, True))
 
     def test_relative_directory_is_not_guessed(self):
         # The shell expanded it, relative to a directory or variable the installer does not know.

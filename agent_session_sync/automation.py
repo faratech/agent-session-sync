@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import legacy
-from .io import SyncError, atomic_write, digest, json_bytes
+from .io import SyncError, atomic_write, digest, find_program, json_bytes
 from .ownership import command_owner, SESSION, MEMORY
 from .discovery import Installation, load_config, default_homes
 from .adapters import BUILTINS
@@ -96,6 +96,32 @@ def settings_path(adapter):
     return adapter.home / "settings.json"
 
 
+# Where Claude looks for Git Bash before it tries the folder of git itself.
+GIT_BASH = ("C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files (x86)\\Git\\bin\\bash.exe")
+
+
+def git_bash(settings):
+    """Whether Claude, with these settings, finds Git Bash on this Windows machine."""
+    variables = settings.get("env")
+    configured = variables.get("CLAUDE_CODE_GIT_BASH_PATH") if isinstance(variables, dict) else None
+    candidates = [configured or os.environ.get("CLAUDE_CODE_GIT_BASH_PATH")] + list(GIT_BASH)
+    git = find_program("git")
+    if git:
+        candidates.append(str(Path(git).parent.parent / "bin/bash.exe"))
+    return any(isinstance(path, str) and os.path.isfile(path) for path in candidates)
+
+
+def claude_command(argv, settings):
+    """The fields of a Claude hook that say what to run, in the shell Claude will use.
+
+    On Windows without Git Bash that is PowerShell, which prints a line of quoted strings unless
+    it starts with &. Where Git Bash exists the line stays as it was: an older Claude passes any
+    line to bash, where a leading & is a syntax error."""
+    if os.name == "nt" and not git_bash(settings):
+        return {"shell": "powershell", "command": shell_command(argv, powershell=True)}
+    return {"command": shell_command(argv)}
+
+
 def edit_hooks(adapter, command_base, uninstall=False):
     """Return a preview; no file writes occur here."""
     name = adapter.installation.harness
@@ -154,8 +180,9 @@ def edit_hooks(adapter, command_base, uninstall=False):
                     groups.append(dict(group, hooks=kept))
             if not uninstall:
                 action = "start" if event == "SessionStart" else "stop"
-                groups.append({"matcher": "*" if name == "muse" else "", "hooks": [{"type": "command", "timeout": 120,
-                    "command": shell_command(command_base + ["hook", "--harness", adapter.endpoint, "--event", action])}]})
+                argv = command_base + ["hook", "--harness", adapter.endpoint, "--event", action]
+                command = claude_command(argv, cfg) if name == "claude" else {"command": shell_command(argv)}
+                groups.append({"matcher": "*" if name == "muse" else "", "hooks": [dict(command, type="command", timeout=120)]})
             if groups:
                 hooks[event] = groups
             elif entries:
@@ -199,7 +226,7 @@ def memory_hook_preview(path, raw, current, command, uninstall=False):
         if kept or not handlers:
             kept_groups.append(dict(group, hooks=kept))
     if not uninstall:
-        kept_groups.append({"matcher": "", "hooks": [{"type": "command", "command": shell_command(command), "timeout": 120, "async": True}]})
+        kept_groups.append({"matcher": "", "hooks": [dict(claude_command(command, cfg), **{"type": "command", "timeout": 120, "async": True})]})
     if kept_groups:
         hooks["Stop"] = kept_groups
     elif groups:

@@ -1,6 +1,7 @@
 """Windows behavior, emulated so that it is tested on every platform."""
 import isolation  # noqa: F401  (first: keeps tests off the real state and config)
 import contextlib
+import json
 import os
 import sys
 import tempfile
@@ -10,9 +11,12 @@ from pathlib import Path
 from unittest import mock
 from xml.etree import ElementTree
 
+from test_sync import Workspace
 from agent_session_sync import automation, discovery
 from agent_session_sync import io as io_module
 from agent_session_sync.discovery import find_executable
+from agent_session_sync.io import json_bytes
+from agent_session_sync.ownership import MEMORY, SESSION, command_owner
 
 
 @contextlib.contextmanager
@@ -93,6 +97,76 @@ class ScheduledTask(unittest.TestCase):
             directory = str(Path(state).absolute())
             self.check(document, ["pythonw.exe", "C:\\sync.py", "--state-dir", directory, "--config",
                                   str(Path(directory) / "automation-config.json"), "sync", "--quiet"])
+
+
+class ClaudeHookShell(Workspace):
+    def setUp(self):
+        super().setUp()
+        for adapter in self.adapters.values():
+            adapter.options["settings"] = str(self.base / adapter.endpoint / "settings.json")
+
+    @contextlib.contextmanager
+    def machine(self, known=(), path="", variable=""):
+        with windows(automation, io_module), mock.patch.object(automation, "GIT_BASH", known, create=True), \
+             mock.patch.dict(os.environ, {"PATH": path, "PATHEXT": ".EXE", "CLAUDE_CODE_GIT_BASH_PATH": variable}):
+            yield
+
+    def file(self, relative):
+        path = self.base / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"")
+        path.chmod(0o755)
+        return str(path)
+
+    def hooks(self, harness="claude"):
+        document = json.loads(Path(self.adapters[harness].options["settings"]).read_text(encoding="utf-8"))
+        return [h for groups in document.get("hooks", {}).values() for g in groups for h in g["hooks"]]
+
+    def setup(self, **options):
+        return automation.setup(self.adapters, self.state, {}, no_cron=True, memories=True, **options)
+
+    def test_hooks_use_powershell_only_without_git_bash(self):
+        bash = self.file("Git/bin/bash.exe")
+        unrelated = {"type": "command", "command": "echo mine"}
+        settings = Path(self.adapters["claude"].options["settings"])
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_bytes(json_bytes({"hooks": {"Stop": [{"matcher": "", "hooks": [unrelated]}]}}))
+        # Git Bash is absent, present, and removed again; each install replaces the other form.
+        for known in ((), (bash,), ()):
+            with self.subTest(known=known), self.machine(known=known):
+                self.setup()
+                self.assertFalse([change for change in self.setup() if "hooks" in change])
+                ours = [h for h in self.hooks() if h != unrelated]
+                self.assertEqual(sorted(command_owner(h["command"]) for h in ours), [SESSION, SESSION, MEMORY])
+                for hook in ours:
+                    if known:
+                        self.assertNotIn("shell", hook)
+                        self.assertTrue(hook["command"].startswith('"'), hook)
+                    else:
+                        self.assertEqual(hook["shell"], "powershell")
+                        self.assertTrue(hook["command"].startswith("& '"), hook)
+                # Which shell the other harnesses use does not depend on Git Bash.
+                self.assertTrue(all("shell" not in h and h["command"].startswith('"') for h in self.hooks("muse")))
+        for known in ((), (bash,)):
+            for uninstalling in ((), (bash,)):
+                with self.subTest(installed=known, uninstalling=uninstalling):
+                    with self.machine(known=known):
+                        self.setup()
+                    with self.machine(known=uninstalling):
+                        self.setup(uninstall=True)
+                    self.assertEqual(self.hooks(), [unrelated])
+
+    def test_git_bash_is_found_where_claude_looks(self):
+        bash = self.file("Git/bin/bash.exe")
+        git = os.path.dirname(self.file("Git/cmd/git.EXE"))
+        missing = str(self.base / "missing/bash.exe")
+        environment = {"env": {"CLAUDE_CODE_GIT_BASH_PATH": bash}}
+        for expected, settings, machine in (
+                (False, {}, {}), (False, {}, {"known": (missing,), "variable": missing}), (False, {"env": "unusable"}, {}),
+                (True, {}, {"known": (missing, bash)}), (True, {}, {"variable": bash}), (True, environment, {}),
+                (True, {}, {"path": git}), (True, {}, {"variable": missing, "path": git})):
+            with self.subTest(settings=settings, machine=machine), self.machine(**machine):
+                self.assertIs(automation.git_bash(settings), expected)
 
 
 if __name__ == "__main__":
