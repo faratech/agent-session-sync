@@ -16,7 +16,8 @@ from test_review_round import CliWorkspace
 from test_sync import IDS, Workspace
 from agent_session_sync import cli, discovery
 from agent_session_sync import engine as engine_module
-from agent_session_sync.model import Session
+from agent_session_sync.io import normalized_workspace
+from agent_session_sync.model import Session, instant
 from agent_session_sync.store import Store
 
 
@@ -102,6 +103,103 @@ class IndexOpen(Workspace):
         self.assertEqual(store.db.execute("PRAGMA user_version").fetchone()[0], 3)
         store.close()
         self.assertEqual(index.read_bytes(), before)  # the header counts every write transaction
+
+
+class PointersAreReadOncePerSync(Workspace):
+    """#183: one sync reads an inbox pointer and resolves a workspace once, with the same outcome."""
+
+    def setUp(self):
+        super().setUp()
+        self.live = self.engine()
+        self.live.sync(days=None)
+        self.assertEqual(self.live.sync(days=None), [])
+        self.pointers = {name: self.live.inbox_path(name, str(self.project)) for name in self.adapters}
+
+    def checked_sync(self):
+        """A sync in which every Engine.complete is also asked with nothing remembered."""
+        engine, original, answers = self.live, self.live.complete, []
+
+        def complete(item):
+            remembered, held = original(item), (engine.spellings, engine.pointers)
+            self.assertIsNotNone(engine.pointers)
+            engine.spellings = engine.pointers = None
+            try:
+                self.assertEqual(remembered, original(item), item and item["destination"])
+            finally:
+                engine.spellings, engine.pointers = held
+            answers.append(remembered)
+            return remembered
+        with mock.patch.object(engine, "complete", complete):
+            results = engine.sync(days=None)
+        self.assertEqual(engine.errors, [])
+        return results, answers
+
+    def test_an_idle_sync_reads_each_pointer_and_resolves_each_workspace_once(self):
+        read, resolved, read_text = [], [], Path.read_text
+
+        def reading(path, *args, **kwargs):
+            read.extend([str(path)] if path.name == "latest.json" else [])
+            return read_text(path, *args, **kwargs)
+
+        def resolving(value):
+            resolved.append(value)
+            return normalized_workspace(value)
+        self.live.config["routes"] = [{"from": source, "to": target, "project": str(self.project)}
+                                      for source in self.adapters for target in self.adapters]
+        with mock.patch.object(Path, "read_text", reading), mock.patch.object(engine_module, "normalized_workspace", resolving):
+            self.assertEqual(self.live.sync(days=None), [])
+        self.assertEqual(sorted(read), sorted(map(str, self.pointers.values())))
+        self.assertEqual(len(resolved), len(set(resolved)), resolved)
+
+    def test_a_missing_damaged_or_old_pointer_is_written_again_as_before(self):
+        good = json.loads(self.pointers["codex"].read_text(encoding="utf-8"))
+        cases = {"missing": None, "damaged": b"{", "not an object": b"[]", "no date": b"{}", "date of another type": b'{"updated": 5}',
+                 "invalid date": b'{"updated": "yesterday"}', "old": json.dumps(dict(good, updated="2020-01-01T00:00:00Z")).encode("utf-8"),
+                 "context gone": json.dumps(dict(good, context=str(self.base / "gone" / "context.md"))).encode("utf-8")}
+        for name, content in cases.items():
+            for destination in ("codex", "muse"):
+                with self.subTest(name, destination=destination):
+                    self.pointers[destination].unlink()
+                    if content is not None:
+                        self.pointers[destination].write_bytes(content.replace(good["id"].encode("ascii"), self.newest(destination)["id"].encode("ascii")))
+                    results, answers = self.checked_sync()
+                    # The newest conversation's handoff writes the pointer, which then serves the older ones.
+                    self.assertEqual([item["destination"] for item in results], [destination])
+                    self.assertEqual(answers.count(False), 1)
+                    self.assertEqual(self.live.sync(days=None), [])
+
+    def newest(self, destination):
+        return max((json.loads(row[0]) for row in self.live.store.db.execute("SELECT document FROM transfers WHERE destination=?", (destination,))),
+                   key=lambda item: instant(item["updated"]))
+
+    def test_a_handoff_in_the_same_sync_is_seen(self):
+        self.append(self.paths["codex"], {"timestamp": "2026-10-16T12:00:00Z", "type": "response_item", "payload": {
+            "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "New result."}]}})
+        results, _ = self.checked_sync()
+        self.assertEqual({item["destination"] for item in results}, set(self.adapters) - {"codex"})
+        self.assertEqual(self.checked_sync()[0], [])
+
+    def test_a_moved_state_directory_renews_the_pointers(self):
+        self.live.close()
+        moved = self.base / "moved state"
+        self.state.rename(moved)
+        self.state = moved
+        self.live = self.engine()
+        self.assertTrue(self.checked_sync()[0])
+        self.assertEqual(self.checked_sync()[0], [])
+
+    def test_nothing_is_remembered_between_syncs(self):
+        item, pointer = self.newest("muse"), self.pointers["muse"]
+        self.assertTrue(self.live.complete(item))
+        content = pointer.read_bytes()
+        pointer.unlink()  # another process
+        self.assertFalse(self.live.complete(item))
+        pointer.write_bytes(content)
+        self.assertTrue(self.live.complete(item))
+        with mock.patch.object(self.live, "scan", side_effect=sqlite3.OperationalError("disk I/O error")), self.assertRaises(sqlite3.Error):
+            self.live.sync(days=None)
+        pointer.unlink()
+        self.assertFalse(self.live.complete(item), "a sync that failed leaves nothing behind either")
 
 
 class CompressedTwin(Workspace):

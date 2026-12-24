@@ -181,11 +181,6 @@ def holds_import(path, item):
     return named == item["native_id"]
 
 
-def inbox_path(directory, destination, workspace):
-    """The pointer to the newest context handoff for a destination and workspace."""
-    return Path(directory) / "inbox" / identity(destination) / identity(normalized_workspace(workspace)) / "latest.json"
-
-
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 DEFAULT_MIN_FREE_GB = 5
 
@@ -247,6 +242,9 @@ class Engine:
         self.skips = []
         # Per Codex endpoint, the current imports its syncs made or found complete (see imported).
         self.codex_imports = {}
+        # While a sync runs: the normalized form of each workspace spelling, and the inbox pointer of
+        # each (destination, normalized workspace). None between syncs, when other processes write them.
+        self.spellings = self.pointers = None
 
     def close(self):
         self.store.close()
@@ -257,7 +255,15 @@ class Engine:
     def route_allowed(self, source, workspace, destination):
         routes = self.config.get("routes")
         return routes is None or any(r.get("from") == source and r.get("to") == destination
-            and (not r.get("project") or normalized_workspace(r["project"]) == normalized_workspace(workspace)) for r in routes)
+            and (not r.get("project") or self.normalized(r["project"]) == self.normalized(workspace)) for r in routes)
+
+    def normalized(self, workspace):
+        """normalized_workspace, which resolves each spelling once in a sync."""
+        if self.spellings is None or not isinstance(workspace, str):
+            return normalized_workspace(workspace)
+        if workspace not in self.spellings:
+            self.spellings[workspace] = normalized_workspace(workspace)
+        return self.spellings[workspace]
 
     def scan(self, project=None, harness=None, days=30, force=False, selector=None, defer=None, _summary_sources=None):
         """Sessions in scope, newest first. defer=(interval, fresh keys) leaves out large
@@ -273,10 +279,10 @@ class Engine:
         self.deferred_sources = []
         since = time.time() - days * 86400 if days is not None else 0
         project_key = normalized_workspace(project) if project else None
-        spellings = {}
+        spellings = {} if self.spellings is None else self.spellings
 
         def normalize(value):
-            # Many sessions share a few workspaces; resolve each spelling once per scan.
+            # Many sessions share a few workspaces; resolve each spelling once per scan (or sync).
             if value not in spellings:
                 spellings[value] = normalized_workspace(value)
             return spellings[value]
@@ -457,7 +463,7 @@ class Engine:
                     continue
                 if (session.key not in keys and wanted(session.key, session.native_id)
                         and (not harness or harness in (session.harness, session.endpoint))
-                        and (not project_key or normalized_workspace(session.workspace) == project_key)):
+                        and (not project_key or normalize(session.workspace) == project_key)):
                     # An imported snapshot's key names its content, so its revision can be memoized.
                     self.stamps[session.key] = ["import"]
                     result.append(session)
@@ -738,7 +744,22 @@ class Engine:
         return identity(session.key, revision or session.revision, destination, "native" if native else "context", str(budget), note, "renderer-" + str(RENDER_VERSION))
 
     def inbox_path(self, destination, workspace):
-        return inbox_path(self.directory, destination, workspace)
+        """The pointer to the newest context handoff for a destination and workspace."""
+        return self.directory / "inbox" / identity(destination) / identity(self.normalized(workspace)) / "latest.json"
+
+    def pointer(self, destination, workspace):
+        """What that pointer holds, None when it cannot be read. A sync reads each one once: it holds the
+        lock every other writer takes, and apply forgets the one it writes."""
+        key = destination, self.normalized(workspace)
+        if self.pointers is not None and key in self.pointers:
+            return self.pointers[key]
+        try:
+            value = json.loads(self.inbox_path(destination, workspace).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            value = None
+        if self.pointers is not None:
+            self.pointers[key] = value
+        return value
 
     def complete(self, item):
         """Check artifact availability without re-rendering large conversations."""
@@ -751,7 +772,7 @@ class Engine:
         if item.get("target") and not present(item["target"]):
             return False
         try:
-            pointer = json.loads(self.inbox_path(item["destination"], item["workspace"]).read_text(encoding="utf-8-sig"))
+            pointer = self.pointer(item["destination"], item["workspace"])
             if pointer.get("id") == item.get("id") and not os.path.isfile(pointer["context"]):
                 return False  # written before the state directory moved
             return isinstance(pointer.get("updated"), str) and instant(pointer["updated"]) >= instant(item["updated"])
@@ -917,6 +938,8 @@ class Engine:
         except SyncError:
             old_instant = instant("")
         if instant(item["updated"]) >= old_instant:
+            if self.pointers is not None:
+                self.pointers.pop((item["destination"], self.normalized(item["workspace"])), None)
             atomic_write(pointer, json_bytes(result), replace=True)
         return dict(result, continued=True) if continued else result
 
@@ -1040,6 +1063,13 @@ class Engine:
     def sync(self, source=None, destination=None, project=None, days=30, budget=DEFAULT_BUDGET, fresh=None):
         """Hand off every in-scope session. fresh: keys of sessions a hook just reported,
         which are never deferred as still being written."""
+        self.spellings, self.pointers = {}, {}
+        try:
+            return self.sync_pass(source, destination, project, days, budget, fresh)
+        finally:
+            self.spellings = self.pointers = None
+
+    def sync_pass(self, source, destination, project, days, budget, fresh):
         if source and not any(source in (key, adapter.installation.harness) for key, adapter in self.adapters.items()):
             raise SyncError("unknown source: " + source)
         fresh = set(fresh or ())
@@ -1060,7 +1090,7 @@ class Engine:
         context_seen, held = set(), {}
         for endpoint, workspace, written in self.deferred_sources:
             try:
-                workspace_key = normalized_workspace(workspace) if workspace else None
+                workspace_key = self.normalized(workspace) if workspace else None
             except SyncError:
                 workspace_key = None
             for target in targets:
@@ -1092,7 +1122,7 @@ class Engine:
                                                 functools.partial(self.rollout_copies, source_endpoint))) else None
             try:
                 revision = session.revision if summarized else self.revision_of(session)
-                workspace_key = normalized_workspace(session.workspace)
+                workspace_key = self.normalized(session.workspace)
                 updated_text = session.updated
                 updated = instant(updated_text).timestamp() if updated_text else 0
             except (SyncError, ValueError, OverflowError) as exc:
