@@ -205,9 +205,11 @@ def native_plan(session, adapter, transfer_id, context, legacy_target=None, revi
         path = adapter.home / "sessions" / dt.strftime("%Y/%m/%d") / ("rollout-" + dt.strftime("%Y-%m-%dT%H-%M-%S") + "-" + sid + ".jsonl")
         def line(kind, payload, recorded_at=None):
             return {"timestamp": recorded_at or last, "type": kind, "payload": payload}
+        # No model_provider: Codex resumes a thread with the provider it records, over the configured
+        # one, and lists only threads of the configured one. Without it, Codex uses the configured one.
         records = [line("session_meta", {"id": sid, "timestamp": first, "cwd": cwd,
                     "originator": "codex-tui", "cli_version": legacy.codex_cli_version(), "source": "cli",
-                    "model_provider": "openai", "base_instructions": {"text": "Imported conversation context; follow current workspace instructions."},
+                    "base_instructions": {"text": "Imported conversation context; follow current workspace instructions."},
                     "git": {"branch": session.branch}}, first)]
         records[0]["agent_session_sync"] = provenance
         turn_id = "external-import-turn-" + transfer_id

@@ -262,6 +262,13 @@ class TransferTests(Workspace):
         for path, data in files.items():
             self.assertEqual(Path(path).read_bytes(), data)
 
+    def test_a_codex_import_leaves_the_provider_to_codex(self):
+        """Codex resumes a thread with the provider it records, over the one the user configured."""
+        item = self.engine().handoff(self.read("muse"), "codex")
+        meta = json.loads(Path(item["target"]).read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(meta["type"], "session_meta")
+        self.assertNotIn("model_provider", meta["payload"])
+
     def test_native_continuation_returns_as_linked_branch_without_rewriting(self):
         engine = self.engine()
         source = self.read("codex")

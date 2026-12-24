@@ -170,7 +170,8 @@ class NativeResumeSmoke(Workspace):
             self.append(self.paths["muse"], {"schema_version": 1, "sequence": 99, "recorded_at": 1893456000000,
                     "payload": {"kind": "event", "run_id": "r1", "event": {"kind": "assistant_message_committed", "text": "Latest fixture context."}}})
             command = [executable, "--model", "gemini-3.8-flash", "--effort", "low", "-p", "Fixture continuation.", "--output-format", "json"]
-        process = subprocess.run(command, cwd=str(self.project), env=env, capture_output=True, text=True, timeout=45)
+        # Codex reads further input from an open stdin before it starts the turn.
+        process = subprocess.run(command, cwd=str(self.project), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
         self.assertEqual(process.returncode, 0, process.stderr + "\n" + process.stdout)
         self.assertTrue(requests, "native resume never reached the local mock model")
         details = ""
