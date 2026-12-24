@@ -392,23 +392,18 @@ class Store:
                 pass
         return None
 
-    def sync_summary(self, key, path, stat, endpoint, native_id):
-        return self.db.execute("""
-            SELECT workspace, updated, revision FROM sync_summaries
-            WHERE key=? AND source_path=? AND stat=?
-            AND NOT EXISTS (SELECT 1 FROM metadata WHERE key=?)
-            """, (key, path, json.dumps(stat), "binding:{}:{}".format(endpoint, native_id))).fetchone()
+    def sync_records(self):
+        """What automatic sync remembers of unchanged sources, read at once rather than by a query for
+        each: the summaries {key: (path, stamp, workspace, updated, revision)}, the skips (see Engine.scan)
+        {key: (path, stamp)}, and the metadata keys of bindings, which overrule both. Storing a parse
+        deletes the summary and the skip of its key: a caller that does so drops them here too."""
+        return ({row[0]: tuple(row)[1:] for row in self.db.execute("SELECT key, source_path, stat, workspace, updated, revision FROM sync_summaries")},
+                {row[0]: tuple(row)[1:] for row in self.db.execute("SELECT key, source_path, stat FROM sync_skips")},
+                {row[0] for row in self.db.execute("SELECT key FROM metadata WHERE key >= 'binding:' AND key < 'binding;'")})
 
     def save_sync_summaries(self, rows):
         with self.db:
             self.db.executemany("INSERT OR REPLACE INTO sync_summaries VALUES (?, ?, ?, ?, ?, ?)", rows)
-
-    def sync_skip(self, key, path, stat, endpoint, native_id):
-        """Whether automatic sync found nothing to hand off in exactly this file (see Engine.scan)."""
-        return self.db.execute("""
-            SELECT 1 FROM sync_skips WHERE key=? AND source_path=? AND stat=?
-            AND NOT EXISTS (SELECT 1 FROM metadata WHERE key=?)
-            """, (key, path, json.dumps(stat), "binding:{}:{}".format(endpoint, native_id))).fetchone() is not None
 
     def save_sync_skips(self, rows):
         with self.db:

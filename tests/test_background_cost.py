@@ -202,6 +202,55 @@ class PointersAreReadOncePerSync(Workspace):
         self.assertFalse(self.live.complete(item), "a sync that failed leaves nothing behind either")
 
 
+class IdleScan(Workspace):
+    """What a sync asks of the index and the disk about sources that did not change."""
+
+    def rollout(self, name, sid):
+        """Another Codex rollout holding the fixture's conversation as session sid."""
+        path = self.paths["codex"].with_name(name)
+        path.write_text(self.paths["codex"].read_text(encoding="utf-8").replace(IDS["codex"], sid), encoding="utf-8")
+        return path
+
+    def settled(self):
+        engine = self.engine()
+        engine.sync(days=None)
+        self.assertEqual(engine.sync(days=None), [])
+        return engine
+
+    def test_queries_and_stats_do_not_add_up_with_the_sources(self):
+        engine, counts = self.settled(), []
+        for round_ in range(2):
+            statements, checked, stat = [], [], os.stat
+
+            def counting(path, *args, **kwargs):
+                checked.append(str(path))
+                return stat(path, *args, **kwargs)
+            engine.store.db.set_trace_callback(statements.append)
+            with mock.patch.object(engine_module.os, "stat", counting):
+                found = engine.scan(days=None, _summary_sources={})
+            engine.store.db.set_trace_callback(None)
+            self.assertEqual(engine.errors, [])
+            counts.append((len(found), len(statements)))
+            sources = [str(path) for path in self.base.glob("codex/sessions/**/*.jsonl")]
+            self.assertEqual([checked.count(path) for path in sources], [1] * len(sources))
+            for digit in "abcd":
+                sid = digit + IDS["codex"][1:]
+                self.rollout("rollout-2026-10-15T11-00-00-" + sid + ".jsonl", sid)
+            engine.sync(days=None)
+            engine.sync(days=None)
+        self.assertGreater(counts[1][0], counts[0][0])
+        self.assertEqual(counts[1][1], counts[0][1])
+
+    def test_a_rollout_that_names_another_session_still_drops_its_summary(self):
+        """Its parse replaces the one of that session, whose summary would no longer match the index."""
+        renamed = self.rollout("rollout-2026-10-15T09-00-00-9" + IDS["codex"][1:] + ".jsonl", IDS["codex"])
+        engine, adapter = self.settled(), self.adapters["codex"]
+        for _ in range(2):
+            with mock.patch.object(adapter, "read", wraps=adapter.read) as read:
+                self.assertEqual(engine.sync(days=None), [])
+            self.assertEqual([call[0][0].path for call in read.call_args_list], [str(renamed), str(self.paths["codex"])])
+
+
 class CompressedTwin(Workspace):
     def test_the_document_is_loaded_only_when_path_stamp_and_size_match(self):
         """#184"""

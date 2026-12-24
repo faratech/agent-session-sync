@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import stat as stat_module
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
@@ -120,6 +121,15 @@ def injection_max_age(config):
         hours = DEFAULT_INJECT_HOURS
     # Beyond a century (or not finite) is no limit: the window must stay a representable date.
     return hours * 3600 if 0 < hours <= 24 * 365 * 100 else None
+
+
+def file_stat(path):
+    """The stat of a regular file, None for anything else, such as an adapter's identifier remote://1."""
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return st if stat_module.S_ISREG(st.st_mode) else None
 
 
 def file_sha(path, chunk=1 << 20):
@@ -276,6 +286,7 @@ class Engine:
         self.skips = []
         use_summaries = _summary_sources is not None
         has_legacy_targets = use_summaries and self.store.db.execute("SELECT 1 FROM legacy_targets LIMIT 1").fetchone()
+        summaries, skips, bindings = self.store.sync_records() if use_summaries else ({}, {}, set())
         self.deferred_sources = []
         since = time.time() - days * 86400 if days is not None else 0
         project_key = normalized_workspace(project) if project else None
@@ -350,9 +361,7 @@ class Engine:
                 continue
             for ref in refs:
                 try:
-                    path = Path(ref.path)
-                    # Not path.is_file(): before Python 3.9 it raises on Windows for an identifier such as remote://1.
-                    st = path.stat() if os.path.isfile(ref.path) else None
+                    st = file_stat(ref.path)
                     if st and st.st_mtime < since:
                         continue
                     stamp = [st.st_mtime_ns, st.st_size, extra,
@@ -366,15 +375,16 @@ class Engine:
                         # Its conversation time (not the file's), so it competes for context slots like the rest.
                         self.deferred_sources.append((endpoint, considered[1], considered[2]))
                         continue
-                    absolute = str(path.absolute())
+                    absolute = str(Path(ref.path).absolute())
                     summarize = use_summaries and not force and st and not hot(extent) and ref.native_id not in duplicates and builtin
-                    if summarize:
-                        row = self.store.sync_summary(key, absolute, stamp, endpoint, ref.native_id)
-                        if row and (not has_legacy_targets or self.store.legacy_import_target(absolute) is None):
-                            if not project_key or normalize(row["workspace"]) == project_key:
-                                result.append(SyncSummary(key, endpoint, absolute, stamp, *row))
+                    if summarize and "binding:{}:{}".format(endpoint, ref.native_id) not in bindings:
+                        row = summaries.get(key)
+                        if (row and row[:2] == (absolute, json.dumps(stamp))
+                                and (not has_legacy_targets or self.store.legacy_import_target(absolute) is None)):
+                            if not project_key or normalize(row[2]) == project_key:
+                                result.append(SyncSummary(key, endpoint, absolute, stamp, *row[2:]))
                             continue
-                        if not has_legacy_targets and self.store.sync_skip(key, absolute, [LINEAGE_VERSION, stamp], endpoint, ref.native_id):
+                        if not has_legacy_targets and skips.get(key) == (absolute, json.dumps([LINEAGE_VERSION, stamp])):
                             continue
                     hint = self.store.workspace_hint(key, absolute, stamp) if st and not force else None
                     known = hint
@@ -388,7 +398,7 @@ class Engine:
                             known = previous[2]
                     if project_key and known and normalize(known) != project_key:
                         continue
-                    cached = self.store.cached(key, str(path.absolute()), stamp) if st and not force else None
+                    cached = self.store.cached(key, absolute, stamp) if st and not force else None
                     if cached is None and st and not force and absolute.endswith(".jsonl.zst"):
                         # Codex compressed the rollout this tool had parsed (it keeps the mtime): same content.
                         cached = self.store.compressed_twin(key, absolute, stamp)
@@ -421,6 +431,9 @@ class Engine:
                         self.store.db.commit()
                     elif not cached:
                         self.store.remember(session, stamp)
+                        # The transcript can name another session than its file does.
+                        summaries.pop(session.key, None)
+                        skips.pop(session.key, None)
                     elif hint != session.workspace:
                         self.store.remember_workspace(session, stamp)
                         self.store.db.commit()
