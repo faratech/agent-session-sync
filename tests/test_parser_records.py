@@ -1,0 +1,76 @@
+"""Record shapes the Claude, Muse, Antigravity and Copilot parsers must tell apart: what the
+user said, what the harness wrote, and what a tool returned."""
+import isolation  # noqa: F401  (first: keeps tests off the real state and config)
+import json
+import unittest
+
+from test_sync import IDS, Workspace
+from agent_session_sync.adapters import SessionRef
+
+
+class RecordCase(Workspace):
+    def write_records(self, path, records):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+        return path
+
+    def parse(self, name, records):
+        """The session `records` parse to, read from a file of their own."""
+        return self.adapters[name].read(SessionRef(IDS[name], str(self.write_records(self.base / "records" / (IDS[name] + ".jsonl"), records))))
+
+    def events(self, session):
+        return [(e.kind, e.text) for e in session.events]
+
+
+class ClaudeRecords(RecordCase):
+    def chain(self, *records):
+        """Claude records linked in order: (type, content or attachment, extra fields)."""
+        result = []
+        for index, (kind, content, *extra) in enumerate(records):
+            record = {"uuid": "r%d" % index, "parentUuid": "r%d" % (index - 1) if index else None, "type": kind,
+                      "cwd": str(self.project), "sessionId": IDS["claude"], "timestamp": "2026-10-15T10:00:%02dZ" % (index % 60)}
+            if kind == "attachment":
+                record["attachment"] = content
+            else:
+                record["message"] = {"role": kind, "content": content}
+            result.append(dict(record, **(extra[0] if extra else {})))
+        return result
+
+    def claude(self, *records):
+        return self.parse("claude", self.chain(*records))
+
+    def queued(self, prompt, mode="prompt", **extra):
+        return "attachment", dict({"type": "queued_command", "prompt": prompt, "commandMode": mode}, **extra)
+
+    def test_a_queued_prompt_without_an_origin_is_a_user_event(self):
+        # Issue #156: SDK hosts write no origin for a prompt typed mid-turn.
+        session = self.claude(
+            ("user", "Audit the parser."),
+            self.queued("Check the renderer too."),
+            self.queued("<task-notification>done</task-notification>", "task-notification"),
+            self.queued("Reminder from the host.", origin={"kind": "unclassified"}),
+            self.queued("Hidden reminder.", isMeta=True),
+            self.queued("Hidden record.") + ({"isMeta": True},),
+            ("assistant", "Checking both."),
+        )
+        self.assertEqual(self.events(session), [
+            ("user", "Audit the parser."), ("user", "Check the renderer too."), ("assistant", "Checking both.")])
+
+    def test_a_queued_prompt_with_an_image_keeps_its_text_and_the_attachment(self):
+        # Issue #159: a prompt with pasted images is a list of blocks.
+        image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}}
+        session = self.claude(
+            ("user", "Audit the parser."),
+            self.queued([{"type": "text", "text": "The page looks like this."}, image], origin={"kind": "human"}),
+            self.queued([image]),
+            self.queued([{"type": "text", "text": "Not typed."}, image], origin={"kind": "unclassified"}),
+            ("assistant", "I see it."),
+        )
+        self.assertEqual(self.events(session), [
+            ("user", "Audit the parser."), ("user", "The page looks like this."), ("attachment", "image"),
+            ("attachment", "image"), ("assistant", "I see it.")])
+        self.assertEqual(session.events[2].data, image)
+
+
+if __name__ == "__main__":
+    unittest.main()

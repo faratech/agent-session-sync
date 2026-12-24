@@ -88,7 +88,7 @@ to stderr and keep stdout available for the CLI's JSON and hook protocols.
 Fixtures are invented; no user transcripts are committed. Codex/Claude retain
 the v1 utility's supported event families, adding strict JSONL parsing and Claude
 parent-chain selection. Record shapes handled beyond those families, each with a
-regression test in `tests/test_issue_regressions.py`:
+regression test in `tests/test_issue_regressions.py` or `tests/test_parser_records.py`:
 
 - Codex: prompts from `event_msg` `user_message` or `item_completed` `UserMessage`
   items; empty rollouts are not sessions yet.
@@ -96,8 +96,10 @@ regression test in `tests/test_issue_regressions.py`:
   or the last conversation record before the boundary, and bridged
   `isCompactSummary` records are dropped; parallel tool calls and results and
   `/goal` side branches hang off the active chain; mid-turn prompts are
-  `queued_command` attachments (`origin.kind == "human"`, or `Goal set:`
-  auto-continuations); `<command-args>` of slash commands, including
+  `queued_command` attachments (`origin.kind == "human"`, no origin at all with
+  `commandMode == "prompt"` as SDK hosts write them, or `Goal set:`
+  auto-continuations), whose prompt is a string or a list of text and image
+  blocks; `<command-args>` of slash commands, including
   `system`/`local_command` records, are user text; `origin.kind ==
   "task-notification"` turns are skipped; `custom-title`, then `ai-title`, names
   the session.

@@ -320,15 +320,21 @@ class Claude(Adapter):
             session.workspace = session.workspace or record.get("cwd", "")
             session.branch = session.branch or record.get("gitBranch", "")
             queued = record.get("attachment") if record.get("type") == "attachment" else None
-            if isinstance(queued, dict) and queued.get("type") == "queued_command" and not record.get("isSidechain") \
-                    and isinstance(queued.get("prompt"), str):
-                origin = (queued.get("origin") or {}).get("kind")
-                if origin == "human":
+            if isinstance(queued, dict) and queued.get("type") == "queued_command" and not record.get("isSidechain"):
+                origin, prompt = (queued.get("origin") or {}).get("kind"), queued.get("prompt")
+                value = text(prompt)
+                # SDK-hosted sessions record a typed prompt without any origin.
+                if origin == "human" or queued.get("origin") is None and queued.get("commandMode") == "prompt" \
+                        and not queued.get("isMeta") and not record.get("isMeta"):
                     # Messages typed mid-turn exist only as queued-command attachments.
-                    self.add(session, record, "user", queued["prompt"])
-                elif origin == "auto-continuation" and queued["prompt"].startswith("Goal set: "):
+                    self.add(session, record, "user", value)
+                    # A prompt with pasted images is a list of blocks.
+                    for block in prompt if isinstance(prompt, list) else ():
+                        if isinstance(block, dict) and block.get("type") in ("image", "document"):
+                            self.add(session, record, "attachment", block["type"], data=block)
+                elif origin == "auto-continuation" and value.startswith("Goal set: "):
                     # A /goal typed mid-turn is queued as its confirmation.
-                    self.add(session, record, "user", "/goal " + queued["prompt"][len("Goal set: "):].strip())
+                    self.add(session, record, "user", "/goal " + value[len("Goal set: "):].strip())
                 continue
             if record.get("type") == "system" and record.get("subtype") == "local_command" and not record.get("isSidechain"):
                 command = slash_command(text(record.get("content", "")))
