@@ -729,7 +729,7 @@ class Muse(Adapter):
                     self.add(session, record, "tool_call", name=call.get("name"), call_id=call.get("call_id"), data={"arguments": call.get("args", {})})
             elif kind == "tool_result_batch_committed":
                 for result in event.get("results", []):
-                    value = result.get("text", "")
+                    value = result.get("text") or ""
                     # An empty result still answers its call.
                     self.add(session, record, "tool_result", value, call_id=result.get("tool_call_id"), data=None if value else {"output": ""})
             elif kind == "tool_output_ref":

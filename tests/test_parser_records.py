@@ -289,9 +289,9 @@ class MuseRecords(RecordCase):
             self.run_event("run1", "assistant_tool_calls_committed", tool_calls=[
                 {"name": "shell", "call_id": "c1", "args": {"command": "touch a"}}, {"name": "shell", "call_id": "c2", "args": {"command": "ls"}}]),
             self.run_event("run1", "tool_result_batch_committed", results=[
-                {"tool_call_id": "c1", "text": ""}, {"tool_call_id": "c2", "text": "a"}])))
+                {"tool_call_id": "c1", "text": ""}, {"tool_call_id": "c2", "text": "a"}, {"tool_call_id": "c3", "text": None}])))
         self.assertEqual([(e.text, e.call_id, e.data) for e in session.events if e.kind == "tool_result"],
-                         [("", "c1", {"output": ""}), ("a", "c2", {})])
+                         [("", "c1", {"output": ""}), ("a", "c2", {}), ("", "c3", {"output": ""})])
 
 
 class CopilotRecords(RecordCase):
