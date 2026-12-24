@@ -207,6 +207,28 @@ class AntigravityRecords(RecordCase):
                 self.assertEqual(sync.called, sid != child)
                 self.assertEqual(bool(engine.store.workspace("agy", sid)), sid != child)
 
+    def message(self, body):
+        return "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n" + body + "\n</SYSTEM_MESSAGE>"
+
+    def test_results_of_background_commands_are_kept(self):
+        # Issue #166
+        finished = ("[Message] timestamp=2026-10-15T10:00:04Z sender=task-7 priority=MESSAGE_PRIORITY_HIGH "
+                    "content=Task id \"task-7\" finished with result:\n\nThe command exited with code 1.\nOutput: 2 failed </SYSTEM_MESSAGE>")
+        session = self.parse("agy", [
+            self.step(0, "USER_INPUT", "<USER_REQUEST>Run the suite.</USER_REQUEST>", "USER_EXPLICIT"),
+            self.step(1, "PLANNER_RESPONSE", "Half a rep", status="RUNNING"),
+            self.step(2, "GENERIC", "Tool is running as a background task: task-7\n10 passed", status="RUNNING"),
+            self.step(3, "SYSTEM_MESSAGE", self.message("Stop hook: continue, whoever the sender=is."), "SYSTEM"),
+            self.step(4, "SYSTEM_MESSAGE", self.message(finished), "SYSTEM"),
+            self.step(5, "GENERIC", "Stopped.", status="CANCELED"),
+            self.step(6, "SYSTEM_MESSAGE", "An unknown form from sender=task-8", "SYSTEM"),
+            self.step(7, "PLANNER_RESPONSE", "Two tests fail."),
+        ])
+        self.assertEqual(self.events(session), [
+            ("user", "Run the suite."), ("tool_result", "Tool is running as a background task: task-7\n10 passed"),
+            ("tool_result", "Task id \"task-7\" finished with result:\n\nThe command exited with code 1.\nOutput: 2 failed </SYSTEM_MESSAGE>"),
+            ("tool_result", "Stopped."), ("assistant", "Two tests fail.")])
+
 
 if __name__ == "__main__":
     unittest.main()

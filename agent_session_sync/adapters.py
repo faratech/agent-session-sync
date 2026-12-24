@@ -571,6 +571,10 @@ class Muse(Adapter):
         return session
 
 
+# Antigravity delivers the result of a background task or subagent as a system message from it.
+TASK_MESSAGE = re.compile(r"<SYSTEM_MESSAGE>\s*\[Message\][^\n]*?\bsender=\S[^\n]*?\bcontent=(.*)</SYSTEM_MESSAGE>", re.S)
+
+
 class Antigravity(Adapter):
     format_name = "step transcripts (USER_INPUT / PLANNER_RESPONSE)"
 
@@ -634,7 +638,11 @@ class Antigravity(Adapter):
                     raise SyncError("Antigravity workspacePaths must be an array of strings: " + ref.path)
                 session.workspace = session.workspace or record.get("cwd", "") or next(iter(paths or []), "")
             kind = record.get("type")
-            if record.get("status") not in (None, "DONE", "ERROR", "CANCELLED"):
+            tool_output = kind in ("RUN_COMMAND", "CODE_ACTION", "TOOL_RESULT") or record.get("source") == "TOOL" \
+                or kind == "GENERIC" and record.get("source") == "MODEL"
+            # A command moved to the background leaves its output so far in a RUNNING step.
+            if record.get("status") not in (None, "DONE", "ERROR", "CANCELED", "CANCELLED") \
+                    and not (tool_output and record["status"] == "RUNNING"):
                 continue
             if record.get("truncated_fields"):
                 session.issues.append("source truncated fields at step {}".format(record.get("step_index")))
@@ -644,8 +652,12 @@ class Antigravity(Adapter):
                 self.add(session, record, "user", match.group(1).strip() if match else value)
             elif kind == "PLANNER_RESPONSE":
                 self.add(session, record, "assistant", value)
-            elif kind in ("RUN_COMMAND", "CODE_ACTION", "TOOL_RESULT") or record.get("source") == "TOOL" or kind == "GENERIC" and record.get("source") == "MODEL":
+            elif tool_output:
                 self.add(session, record, "tool_result", value, name=kind)
+            elif kind == "SYSTEM_MESSAGE":
+                match = TASK_MESSAGE.search(value) if isinstance(value, str) else None
+                if match:
+                    self.add(session, record, "tool_result", match.group(1).strip(), name=kind)
             for call in record.get("tool_calls") or []:
                 self.add(session, record, "tool_call", name=call.get("name"), call_id=call.get("id"), data={"arguments": call.get("args", {})})
         if not session.workspace:
