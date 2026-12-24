@@ -324,5 +324,45 @@ class AttachedMedia(CodexThreads):
         self.assertEqual(self.events([note, typed], [said]), [])
 
 
+class RolledBackTurns(CodexThreads):
+    """Older Codex releases undo turns with a thread_rolled_back record instead of a new rollout."""
+
+    @staticmethod
+    def rolled_back(count):
+        return {"type": "event_msg", "payload": {"type": "thread_rolled_back", "num_turns": count}}
+
+    def events(self, *records):
+        head = {"type": "session_meta", "payload": {"id": THREAD, "cwd": str(self.project)}}
+        return [e.text for e in self.codex.parse([head, *records], SessionRef(THREAD, "rollout.jsonl")).events]
+
+    def test_undone_turns_are_dropped(self):
+        one, two, three = turn("One.", "1."), turn("Two.", "2."), turn("Three.", "3.")
+        first, second, third = ["One.", "1."], ["Two.", "2."], ["Three.", "3."]
+        for records, expected in (
+                (one + two + [self.rolled_back(1)], first),
+                (one + two + three + [self.rolled_back(2)], first),
+                (one + two + [self.rolled_back(1)] + three, first + third),
+                (one + two + three + [self.rolled_back(1), self.rolled_back(1)], first),
+                (one + two + [self.rolled_back(9)] + three, third),
+                ([self.rolled_back(1)] + one, first),
+                (one + two + [self.rolled_back(0)], first + second),
+                (one + two + [self.rolled_back(None)], first + second)):
+            with self.subTest(expected=expected, records=len(records)):
+                self.assertEqual(self.events(*records), expected)
+
+    def test_a_prompt_that_is_only_an_image_counts_as_a_turn(self):
+        shown = turn("", "A login form.")
+        shown[0]["payload"]["content"] = image(1)
+        shown[1]["payload"]["item"]["content"] = [{"type": "local_image", "path": "/tmp/shot.png"}]
+        self.assertEqual(self.events(*turn("One.", "1."), *shown, self.rolled_back(1)), ["One.", "1."])
+
+    def test_an_import_whose_only_continuation_was_undone_is_not_exported(self):
+        engine = self.engine()
+        item = engine.handoff(self.read("muse"), "codex")
+        with open(item["target"], "a", encoding="utf-8") as stream:
+            stream.writelines(json.dumps(r) + "\n" for r in turn("Ship it.", "Shipped.") + [self.rolled_back(1)])
+        self.assertIsNone(engine.lineage(self.codex.read(SessionRef(item["native_id"], item["target"]))))
+
+
 if __name__ == "__main__":
     unittest.main()

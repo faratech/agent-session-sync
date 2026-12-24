@@ -362,10 +362,17 @@ class Codex(Adapter):
                 parts = item.get("content")
                 prompts.append((text(parts), isinstance(parts, list) and any(
                     isinstance(part, dict) and part.get("type") in ("local_image", "local_audio") for part in parts)))
+        turns = []  # where each typed prompt's events start
         for record in records:
+            payload = record.get("payload") or {}
+            if record.get("type") == "event_msg" and payload.get("type") == "thread_rolled_back":
+                # The user undid the last turns; Codex drops them, back to the first prompt at most.
+                count = payload.get("num_turns")
+                if turns and type(count) is int and count > 0:
+                    del session.events[turns[-min(count, len(turns))]:]
+                    del turns[-count:]
             if record.get("type") != "response_item":
                 continue
-            payload = record.get("payload") or {}
             kind = payload.get("type")
             if kind == "message":
                 role = payload.get("role")
@@ -378,6 +385,7 @@ class Codex(Adapter):
                         continue
                     prompts.remove(prompt)
                     value = prompt[0]
+                    turns.append(len(session.events))
                 if role in ("user", "assistant"):
                     self.add(session, record, role, value)
                     for block in payload.get("content", []):
