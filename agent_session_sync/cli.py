@@ -20,7 +20,7 @@ from .discovery import discover, load_config, state_dir
 from .engine import Engine
 from .io import SyncError, atomic_write, json_bytes, loads, normalized_workspace, write_output, digest, resolved_workspace
 from .model import Session, markdown, imported_snapshot
-from .prune import DEFAULT_RETENTION_DAYS, due as prune_due, mark_pruned, native_from, prune, retention_from
+from .prune import DEFAULT_RETENTION_DAYS, delete_codex_copies, due as prune_due, mark_pruned, native_from, prune, retention_from
 from .render import DEFAULT_BUDGET, HOOK_OUTPUT_LIMITS, fits_hook_output, hook_output_limit, injection_output  # noqa: F401
 from .store import Busy, add_pending, has_pending, has_takeable, single_flight, take_pending
 
@@ -507,20 +507,83 @@ def codex_thread_used(home, native_id, target, references=None):
 
 
 def auto_prune(engine, directory, config, args):
-    """Daily retention after a scheduled sync. A failure is reported but never fails the sync."""
+    """Hourly retention after a scheduled sync. A failure is reported but never fails the sync.
+
+    Returns what is left to do once the sync lock is released, or None: each `codex delete` takes
+    seconds, and a session starting meanwhile would get no context."""
     days = retention_from(config)
     if args.dry_run or days is None or not prune_due(engine.store):
-        return
+        return None
+    copies = []
     try:
-        report = prune(engine.store, directory, days, native=native_from(config), delete=codex_delete(engine.adapters))
+        report = prune(engine.store, directory, days, native=native_from(config), codex_copies=copies)
         mark_pruned(engine.store)
     except (OSError, ValueError, sqlite3.Error) as exc:
         print("agent-session-sync: prune skipped: {}".format(exc), file=sys.stderr)
-        return
-    if args.verbose and not args.json:
-        print("pruned {} handoff folder(s), {} archive snapshot(s), {} image blob(s), {} superseded import(s), {:.1f} MB".format(
-            report["handoffs_removed"], report["archives_removed"], report["blobs_removed"],
-            report["native_copies_removed"], report["bytes_freed"] / 1e6), file=sys.stderr)
+        return None
+    delete = codex_delete(engine.adapters)
+
+    def finish():
+        try:
+            delete_codex_copies(directory, copies, delete, report)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            print("agent-session-sync: prune stopped: {}".format(exc), file=sys.stderr)
+        if args.verbose and not args.json:
+            print("pruned {} handoff folder(s), {} archive snapshot(s), {} image blob(s), {} superseded import(s), {:.1f} MB".format(
+                report["handoffs_removed"], report["archives_removed"], report["blobs_removed"],
+                report["native_copies_removed"], report["bytes_freed"] / 1e6), file=sys.stderr)
+    return finish
+
+
+# Every scheduled run and hook-started sync appends to these. A log over the cap keeps its tail.
+LOGS = ("sync.log", "memory-sync.log")
+LOG_CAP = 1 << 20
+LOG_TAIL = 256 << 10
+
+
+def trim_logs(directory):
+    """Cut an oversized log to its last lines, in place: running syncs hold it open for appending,
+    so a renamed log would keep growing under its new name (and cannot be renamed on Windows)."""
+    for name in LOGS:
+        try:
+            with (Path(directory) / name).open("r+b") as stream:
+                if stream.seek(0, os.SEEK_END) <= LOG_CAP:
+                    continue
+                stream.seek(-LOG_TAIL, os.SEEK_END)
+                tail = stream.read()
+                tail = tail[tail.find(b"\n") + 1:]
+                stream.seek(0)
+                stream.write(tail)
+                stream.truncate()
+        except OSError:
+            continue
+
+
+REPORTED_KEY = "reported_errors"
+REPORT_AGAIN_SECONDS = 86400
+
+
+def report_errors(engine, args):
+    """Print a run's errors. A scheduled or hook-started sync (--quiet) runs every few minutes and
+    would repeat a standing error, such as a transcript over the read limit, each time: it prints
+    one once a day. The exit status always tells that there were errors."""
+    errors = engine.errors
+    if errors and args.command == "sync" and args.quiet and not args.dry_run:
+        now = time.time()
+        try:
+            row = engine.store.db.execute("SELECT value FROM metadata WHERE key=?", (REPORTED_KEY,)).fetchone()
+            known = {k: at for k, at in json.loads(row[0]).items() if 0 <= now - at < REPORT_AGAIN_SECONDS} if row else {}
+        except (ValueError, TypeError, AttributeError):
+            known = {}
+        fresh = {digest(error.encode("utf-8", "replace")): error for error in errors}
+        fresh = {key: error for key, error in fresh.items() if key not in known}
+        errors = list(fresh.values())
+        if fresh:
+            known.update({key: now for key in fresh})
+            engine.store.db.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)", (REPORTED_KEY, json.dumps(known)))
+            engine.store.db.commit()
+    for error in errors:
+        print("agent-session-sync: " + error, file=sys.stderr)
 
 
 def execute(args):
@@ -556,6 +619,7 @@ def execute(args):
         return run_hook(args, adapters, config, directory)
     queued = args.command == "sync" and args.queued and not args.dry_run
     args.engine_ready = False
+    args.after_release = []
     try:
         status, pending_launch = run_locked(args, adapters, config, directory, QUEUED_LOCK_WAIT if queued else 0)
     except Busy:
@@ -576,6 +640,8 @@ def execute(args):
         if not args.dry_run and args.engine_ready and not drain_only:
             hand_on_pending(args, directory)
         raise
+    for step in args.after_release:
+        step()
     if not args.dry_run:
         if args.command == "sync":
             status = max(status, drain_after_release(args, adapters, config, directory))
@@ -771,8 +837,7 @@ def drain_after_release(args, adapters, config, directory):
                 engine = Engine(adapters, directory, False, config)
                 try:
                     taken = drain_pending(engine, directory, args)[1]
-                    for error in engine.errors:
-                        print("agent-session-sync: " + error, file=sys.stderr)
+                    report_errors(engine, args)
                     status = max(status, 1 if engine.errors else 0)
                 finally:
                     engine.close()
@@ -883,19 +948,20 @@ def run_locked(args, adapters, config, directory, wait=0):
                 if args.verbose and not args.json:
                     for item in results:
                         print("{} -> {} ({})".format(item["source_key"], item["destination"], item["mode"]), file=sys.stderr)
-                auto_prune(engine, directory, config, args)
+                if not args.dry_run:
+                    trim_logs(directory)
+                finish = auto_prune(engine, directory, config, args)
+                if finish is not None:
+                    args.after_release.append(finish)
             elif args.command == "prune":
                 days = args.keep_days if args.keep_days is not None else (retention_from(config) or DEFAULT_RETENTION_DAYS)
-                report = prune(engine.store, directory, days, args.dry_run, native=native_from(config),
-                               delete=codex_delete(engine.adapters))
+                delete, copies = codex_delete(engine.adapters), []
+                report = prune(engine.store, directory, days, args.dry_run, native=native_from(config), delete=delete,
+                               codex_copies=copies)
                 if not args.dry_run:
                     mark_pruned(engine.store)
-                text = ("{}{} handoff folder(s), {} archive snapshot(s), {} image blob(s), {} superseded import(s), "
-                        "{} plain duplicate(s) of compressed Codex imports and {} index row(s) of deleted transcripts, "
-                        "{:.1f} MB (kept {} live transfers, retention {} days)").format(
-                    "Would remove " if args.dry_run else "Removed ", report["handoffs_removed"], report["archives_removed"],
-                    report["blobs_removed"], report["native_copies_removed"], report["compressed_duplicates_removed"],
-                    report["index_rows_forgotten"], report["bytes_freed"] / 1e6, report["kept_transfers"], days)
+                    trim_logs(directory)
+                text = ""
                 if args.compact_store:
                     # Runs under the sync lock taken above, so no scheduled sync writes meanwhile.
                     report.update(compact_archives(directory, args.dry_run))
@@ -905,10 +971,19 @@ def run_locked(args, adapters, config, directory, wait=0):
                         report["archive_bytes_before"] / 1e6, report["archive_bytes_after"] / 1e6,
                         "would compress" if args.dry_run else "compressed", report["index_rows_compressed"],
                         report["index_bytes_before"] / 1e6, report["index_bytes_after"] / 1e6)
-                emit(report if args.json else text, args)
-            if engine.errors and not args.json:
-                for error in engine.errors:
-                    print("agent-session-sync: " + error, file=sys.stderr)
+
+                def finish_prune():
+                    delete_codex_copies(directory, copies, delete, report)
+                    summary = ("{}{} handoff folder(s), {} archive snapshot(s), {} image blob(s), {} superseded import(s), "
+                               "{} plain duplicate(s) of compressed Codex imports and {} index row(s) of deleted transcripts, "
+                               "{:.1f} MB (kept {} live transfers, retention {} days)").format(
+                        "Would remove " if args.dry_run else "Removed ", report["handoffs_removed"], report["archives_removed"],
+                        report["blobs_removed"], report["native_copies_removed"], report["compressed_duplicates_removed"],
+                        report["index_rows_forgotten"], report["bytes_freed"] / 1e6, report["kept_transfers"], days)
+                    emit(report if args.json else summary + text, args)
+                args.after_release.append(finish_prune)
+            if not args.json:
+                report_errors(engine, args)
             status = 1 if engine.errors else 0
         finally:
             engine.close()

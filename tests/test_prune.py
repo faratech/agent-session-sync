@@ -12,10 +12,11 @@ from unittest import mock
 from test_sync import Workspace
 from agent_session_sync import cli
 from agent_session_sync.adapters import SessionRef
-from agent_session_sync.io import read_records
+from agent_session_sync.io import TEMPORARY_PREFIX, read_records
 from agent_session_sync import engine as engine_module
 from agent_session_sync.prune import (DEFAULT_RETENTION_DAYS, PRUNE_INTERVAL_SECONDS, SETTLE_SECONDS,
-                                       THIN_BUCKET_SECONDS, due, mark_pruned, prune, retention_from)
+                                       THIN_BUCKET_SECONDS, delete_codex_copies, due, mark_pruned, prune, retention_from)
+from agent_session_sync.store import single_flight
 
 DAY = 86400
 
@@ -246,10 +247,164 @@ class PruneTests(Workspace):
             cli.auto_prune(engine, self.state, {"retention_days": 0}, args)
             cli.auto_prune(engine, self.state, {}, types.SimpleNamespace(dry_run=True, verbose=False, json=False))
 
+    def locked(self, *names):
+        """Path.unlink, refusing files whose name ends in one of names (open in another program)."""
+        original = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if path.name.endswith(names):
+                raise PermissionError("in use: " + path.name)
+            return original(path, *args, **kwargs)
+        return mock.patch.object(Path, "unlink", unlink)
+
+    def test_a_file_that_cannot_be_removed_does_not_stop_the_rest(self):
+        """#191"""
+        engine = self.engine()
+        items = self.revisions(engine, 4)
+        for item in items:
+            age_transfer(self.state, item, 30)
+        blob = self.state / "archives" / "blobs" / ("0" * 64 + ".png")
+        blob.parent.mkdir()
+        blob.write_bytes(b"unreferenced")
+        age([blob], 30)
+        json_locked, md_locked = Path(items[0]["archive"]), Path(items[1]["archive"]).with_suffix(".md")
+        with self.locked(json_locked.name, md_locked.name, blob.name):
+            report = prune(engine.store, self.state, 7)
+        self.assertEqual((report["archives_removed"], report["blobs_removed"]), (1, 0))
+        self.assertTrue(self.gone(items[2]), "the other snapshots are removed")
+        self.assertTrue(json_locked.is_file() and md_locked.is_file() and blob.is_file())
+        report = prune(engine.store, self.state, 7)
+        self.assertEqual((report["archives_removed"], report["blobs_removed"]), (2, 1), "the next prune finds them again")
+        self.assertFalse(json_locked.exists() or md_locked.exists() or blob.exists())
+
+    def test_a_dry_run_reports_the_bytes_a_real_run_frees(self):
+        """#194: a transcript is one file linked into its archive and handoff folders."""
+        engine = self.engine()
+        items = self.revisions(engine, 3)
+        items.append(engine.handoff(self.read("codex"), "muse"))
+        for item in items:
+            age_transfer(self.state, item, 30)
+        expected = prune(engine.store, self.state, 7, dry_run=True)
+        actual = prune(engine.store, self.state, 7)
+        self.assertGreater(actual["archives_removed"], 0)
+        self.assertEqual({k: v for k, v in expected.items() if k != "dry_run"}, {k: v for k, v in actual.items() if k != "dry_run"})
+
+    def test_an_injected_context_stays_while_its_session_is_active(self):
+        """#193"""
+        engine = self.engine()
+        engine.scan(days=None)  # the injected session is in the index
+        injected = engine.handoff(self.read("codex"), "agy", mode="context")
+        session = self.read("agy")
+        engine.store.db.execute("INSERT INTO metadata VALUES (?, ?)", ("binding:agy:" + session.native_id, injected["id"]))
+        engine.store.db.commit()
+        newer = engine.handoff(self.grow("codex", "Much later."), "agy", mode="context")
+        stamp_transfer(injected, time.time() - 5 * 3600 - 1)
+        stamp_transfer(newer, time.time() - 5 * 3600)
+        age([session.source_path], 0)
+        prune(engine.store, self.state, 3)
+        self.assertFalse(self.gone(injected), "the agent was told to read this archive")
+        age([session.source_path], 30)
+        prune(engine.store, self.state, 3)
+        self.assertTrue(self.gone(injected))
+
+    def test_files_of_an_interrupted_write_are_removed_once_settled(self):
+        """#211"""
+        engine = self.engine()
+        item = self.revisions(engine, 1)[0]
+        pointer = next((self.state / "inbox").glob("*/*/latest.json"))
+        folders = [self.state, Path(item["archive"]).parent, Path(item["context"]).parent, pointer.parent]
+        old = [folder / (TEMPORARY_PREFIX + "old") for folder in folders]
+        new = [folder / (TEMPORARY_PREFIX + "new") for folder in folders]
+        for path in old + new:
+            path.write_bytes(b"partial")
+        age(old, 1)
+        self.assertEqual(prune(engine.store, self.state, 7, dry_run=True)["temporary_files_removed"], len(old))
+        self.assertTrue(all(path.exists() for path in old))
+        report = prune(engine.store, self.state, 7)
+        self.assertEqual((report["temporary_files_removed"], report["bytes_freed"]), (len(old), 7 * len(old)))
+        self.assertFalse(any(path.exists() for path in old))
+        self.assertTrue(all(path.exists() for path in new), "a write in progress is left alone")
+
     def test_prune_is_a_command(self):
         self.assertEqual(cli.legacy_arguments(["prune", "--keep-days", "3"])[0], "prune")
         args = cli.parser().parse_args(["prune", "--keep-days", "3"])
         self.assertEqual((args.command, args.keep_days), ("prune", 3.0))
+
+
+class CodexCopiesWithoutTheLock(Workspace):
+    """#188: superseded Codex imports are deleted after the sync lock is released."""
+
+    def setUp(self):
+        super().setUp()
+        self.live = self.engine()
+        self.first = self.live.handoff(self.read("claude"), "codex")
+        self.append(self.paths["claude"], {"type": "user", "uuid": "later", "parentUuid": self.last_uuid(), "cwd": str(self.project),
+                                           "timestamp": "2026-10-15T12:00:00Z", "message": {"role": "user", "content": "One more thing."}})
+        self.second = self.live.handoff(self.read("claude"), "codex")
+        self.assertNotEqual(self.first["target"], self.second["target"])
+        for item in (self.first, self.second):
+            stamp_transfer(item, time.time() - 2 * 3600)
+        self.deleted = []
+
+    def last_uuid(self):
+        return read_records(self.paths["claude"])[0][-1]["uuid"]
+
+    def collect(self):
+        copies = []
+        report = prune(self.live.store, self.state, 7, codex_copies=copies)
+        self.assertEqual(report["native_copies_removed"], 0)
+        self.assertEqual([str(copy[0]) for copy in copies], [self.first["target"]])
+        return copies, report
+
+    def delete(self, destination, native_id, path):
+        self.deleted.append(native_id)
+        os.unlink(str(path))
+        return True
+
+    def test_the_lock_is_free_during_the_deletes(self):
+        def delete(*args):
+            with single_flight(self.state):
+                return self.delete(*args)
+        args = types.SimpleNamespace(dry_run=False, verbose=True, json=False)
+        with single_flight(self.state), mock.patch.object(cli, "codex_delete", return_value=delete):
+            finish = cli.auto_prune(self.live, self.state, {}, args)
+        self.assertEqual(self.deleted, [])
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            finish()
+        self.assertEqual(self.deleted, [self.first["native_id"]])
+        self.assertIn("1 superseded import(s)", stderr.getvalue())
+
+    def test_an_unchanged_superseded_copy_is_deleted_and_counted(self):
+        copies, report = self.collect()
+        delete_codex_copies(self.state, copies, self.delete, report)
+        self.assertEqual(self.deleted, [self.first["native_id"]])
+        self.assertEqual(report["native_copies_removed"], 1)
+        self.assertGreater(report["native_bytes_freed"], 0)
+
+    def test_a_copy_continued_after_the_prune_is_kept(self):
+        copies, report = self.collect()
+        self.append(Path(self.first["target"]), {"type": "event_msg", "payload": {"type": "user_message", "message": "continue"}})
+        delete_codex_copies(self.state, copies, self.delete, report)
+        self.assertEqual((self.deleted, report["native_copies_removed"]), ([], 0))
+        # The same, where the file keeps its old time and size.
+        copies[0] = (copies[0][0], Path(self.first["target"]).stat()) + copies[0][2:]
+        delete_codex_copies(self.state, copies, self.delete, report)
+        self.assertEqual(self.deleted, [])
+
+    def test_a_revision_that_became_the_newest_again_is_kept(self):
+        copies, report = self.collect()
+        self.live.store.save_transfer(self.live.store.transfer(self.first["id"]))  # the source returned to it
+        delete_codex_copies(self.state, copies, self.delete, report)
+        self.assertEqual(self.deleted, [])
+
+    def test_nothing_is_deleted_when_the_index_is_gone(self):
+        copies, report = self.collect()
+        self.live.close()
+        (self.state / "sessions.sqlite3").unlink()  # uninstalled with --purge meanwhile
+        delete_codex_copies(self.state, copies, self.delete, report)
+        self.assertEqual(self.deleted, [])
+        self.assertFalse((self.state / "sessions.sqlite3").exists())
 
 
 if __name__ == "__main__":

@@ -375,7 +375,9 @@ the whole thread, it runs only in these conditions:
   messages, goals, attachments or spawned threads;
 - the Codex executable is available.
 
-With no Codex index to check, nothing is deleted.
+With no Codex index to check, nothing is deleted. Codex deletions take seconds each, so
+they run after the sync lock is released, and each copy is checked again right before
+it goes.
 
 Set `prune_native_copies` to `false` to keep every copy, or to a list such as
 `["claude"]` to limit it to some destinations. Prune also drops index entries for
@@ -401,6 +403,16 @@ that already exists is still served.
 
 Transfer records stay in `sessions.sqlite3`. A pruned handoff is never re-rendered,
 because the next sync only checks each route's newest transfer.
+
+The state directory can be moved while nothing uses it: archives and handoffs are
+found by conversation and transfer, not by the path they were written to. Install the
+automation again with the new `--state-dir` afterwards, because hooks and the
+scheduler name the directory. If the index is lost, existing imports are adopted as
+they are, and prune never deletes one it cannot prove unchanged.
+
+`sync.log` and `memory-sync.log` are cut to their last 256 KB once they pass 1 MB. A
+scheduled or hook-started sync (`--quiet`) prints a standing error once a day; its exit
+status is 1 every time.
 
 ```sh
 agent-session-sync update               # managed, uv, or pipx installs
