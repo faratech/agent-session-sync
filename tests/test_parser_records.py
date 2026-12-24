@@ -230,5 +230,59 @@ class AntigravityRecords(RecordCase):
             ("tool_result", "Stopped."), ("assistant", "Two tests fail.")])
 
 
+class MuseRecords(RecordCase):
+    def journal(self, *payloads):
+        """Records of one journal: runtime events, or accepted intents when they have an intent_id."""
+        return [{"schema_version": 1, "id": "m%d" % index, "stream": {"kind": "session", "id": IDS["muse"]}, "sequence": index,
+                 "recorded_at": 1792052385797831 + index, "payload": payload,
+                 "payload_type": "runtime.user_intent.accepted" if "intent_id" in payload else "runtime.session"}
+                for index, payload in enumerate(payloads, 1)]
+
+    def run_event(self, run, kind, **fields):
+        return {"event": dict(fields, kind=kind), "kind": "run", "run_id": run}
+
+    def accepted(self, run, prompt):
+        return {"intent_id": run, "model_messages": [{"content": [{"kind": "text", "text": prompt}]}]}
+
+    def test_a_steer_prompt_that_opens_its_own_run_is_kept(self):
+        # Issue #168: the run of a prompt typed mid-turn starts with an empty prompt.
+        session = self.parse("muse", self.journal(
+            self.accepted("run1", "Fix the login bug."), self.run_event("run1", "started", prompt="Fix the login bug."),
+            self.run_event("run1", "assistant_message_committed", text="Fixed."),
+            self.accepted("run2", "Add a test as well."), self.run_event("run2", "started", prompt=""),
+            self.run_event("run2", "assistant_message_committed", text="Added.")))
+        self.assertEqual(self.events(session), [
+            ("user", "Fix the login bug."), ("assistant", "Fixed."), ("user", "Add a test as well."), ("assistant", "Added.")])
+
+    def test_a_withdrawn_prompt_is_not_a_user_turn(self):
+        # Issue #169: interrupted before any output, the prompt goes back to the composer.
+        def prompt(run, value, *more):
+            return (self.accepted(run, value), self.run_event(run, "user_prompt_display", prompt=value),
+                    self.run_event(run, "started", prompt=value)) + more
+        withdrawn = prompt("run1", "Fix the lgoin", self.run_event("run1", "run_retracted", reason="no_output_interrupt_restore"))
+        session = self.parse("muse", self.journal(*withdrawn, *prompt(
+            "run2", "Fix the login bug.", self.run_event("run2", "assistant_message_committed", text="Fixed."))))
+        self.assertEqual(self.events(session), [("user", "Fix the login bug."), ("assistant", "Fixed.")])
+        # A run retracted for a reason this parser does not know may have produced output.
+        session = self.parse("muse", self.journal(*prompt("run1", "Fix it.", self.run_event("run1", "run_retracted", reason="other"))))
+        self.assertEqual(self.events(session), [("user", "Fix it.")])
+        # With nothing else in it, the session is not listed or handed off.
+        self.write_records(self.paths["muse"], self.journal(*withdrawn))
+        engine = self.engine()
+        self.assertEqual([s.key for s in engine.scan(harness="muse", days=None)], [])
+        self.assertEqual(engine.errors, [])
+
+    def test_an_empty_tool_result_still_answers_its_call(self):
+        # Issue #175
+        session = self.parse("muse", self.journal(
+            self.run_event("run1", "started", prompt="Create the file."),
+            self.run_event("run1", "assistant_tool_calls_committed", tool_calls=[
+                {"name": "shell", "call_id": "c1", "args": {"command": "touch a"}}, {"name": "shell", "call_id": "c2", "args": {"command": "ls"}}]),
+            self.run_event("run1", "tool_result_batch_committed", results=[
+                {"tool_call_id": "c1", "text": ""}, {"tool_call_id": "c2", "text": "a"}])))
+        self.assertEqual([(e.text, e.call_id, e.data) for e in session.events if e.kind == "tool_result"],
+                         [("", "c1", {"output": ""}), ("a", "c2", {})])
+
+
 if __name__ == "__main__":
     unittest.main()

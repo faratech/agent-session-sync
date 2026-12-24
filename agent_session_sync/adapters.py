@@ -506,6 +506,9 @@ class Muse(Adapter):
         harness_runs = {(r.get("payload", {}).get("event") or {}).get("record", {}).get("run_id") for r in expanded
                         if (r.get("payload", {}).get("event") or {}).get("kind") == "goal_run_binding"
                         and (r["payload"]["event"].get("record") or {}).get("authority_kind") in ("continuation", "progress_nudge")} - {None}
+        # A prompt interrupted before any output went back to the composer: the user took it back.
+        withdrawn_runs = {r.get("payload", {}).get("run_id") for r in expanded if (r.get("payload", {}).get("event") or {}).get("kind") == "run_retracted"
+                          and r["payload"]["event"].get("reason") == "no_output_interrupt_restore"} - {None}
         # A displayed prompt links to its run by run_id, or in current builds by intent_id.
         # Records with neither link to nothing, so they never suppress one another.
         displayed_runs = {r.get("payload", {}).get(field) for r in expanded if (r.get("payload", {}).get("event") or {}).get("kind") == "user_prompt_display"
@@ -526,7 +529,7 @@ class Muse(Adapter):
                 session.workspace = session.workspace or fact.get("workspace_root", "")
                 session.branch = session.branch or (fact.get("reference") or {}).get("name", "")
             elif kind in ("user_prompt_display", "started", "runtime.user_intent.accepted") \
-                    and (payload.get("run_id") or payload.get("intent_id")) in harness_runs:
+                    and (payload.get("run_id") or payload.get("intent_id")) in harness_runs | withdrawn_runs:
                 continue
             elif kind == "runtime.command_intake.received" and fact.get("client_id") == "muse-runtime-goal":
                 continue
@@ -546,8 +549,10 @@ class Muse(Adapter):
                 self.add(session, record, "user", shown)
             elif kind == "started" and event.get("prompt") and payload.get("run_id") not in displayed_runs:
                 self.add(session, record, "user", event["prompt"])
-            # Current builds link an accepted intent to its run by intent_id rather than run_id.
-            elif kind == "runtime.user_intent.accepted" and (payload.get("run_id") or payload.get("intent_id")) not in displayed_runs | started_runs:
+            # Current builds link an accepted intent to its run by intent_id rather than run_id. A
+            # prompt typed mid-turn can open a run started with an empty prompt, which shows nothing.
+            elif kind == "runtime.user_intent.accepted" \
+                    and (payload.get("run_id") or payload.get("intent_id")) not in displayed_runs | (set(full_prompts) - {None}):
                 value = "\n".join(text(m.get("content", [])) for m in payload.get("model_messages", []))
                 self.add(session, record, "user", value)
             elif kind == "runtime.command_intake.received" and not displayed_runs and not started_runs:
@@ -564,7 +569,9 @@ class Muse(Adapter):
                     self.add(session, record, "tool_call", name=call.get("name"), call_id=call.get("call_id"), data={"arguments": call.get("args", {})})
             elif kind == "tool_result_batch_committed":
                 for result in event.get("results", []):
-                    self.add(session, record, "tool_result", result.get("text", ""), call_id=result.get("tool_call_id"))
+                    value = result.get("text", "")
+                    # An empty result still answers its call.
+                    self.add(session, record, "tool_result", value, call_id=result.get("tool_call_id"), data=None if value else {"output": ""})
             elif kind == "tool_output_ref":
                 ref_data = event.get("output_ref") or {}
                 self.add(session, record, "attachment", ref_data.get("path") or ref_data.get("uri", "tool output"), data=ref_data)

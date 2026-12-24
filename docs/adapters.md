@@ -109,7 +109,9 @@ regression test in `tests/test_issue_regressions.py` or `tests/test_parser_recor
   the session. A session without any user prompt whose hidden prompt came from a
   host program (`isMeta` with `origin.kind == "unclassified"`, or `turnOrigin ==
   "host_synthetic"`) carries the `HOST_STARTED` issue.
-- Muse: an accepted intent links to its run by `intent_id`; `[Pasted Content N
+- Muse: an accepted intent links to its run by `intent_id`, and is the user's
+  prompt when that run started with an empty one; prompts of runs retracted with
+  `no_output_interrupt_restore` were taken back and are skipped; `[Pasted Content N
   chars]` display text is replaced by the run's started prompt; `goal_run_binding`
   continuations and nudges are harness turns, and the `goal_control` objective is
   the user's `/goal`; tool-task `output` events are not assistant replies.
