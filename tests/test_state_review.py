@@ -10,6 +10,7 @@ from unittest import mock
 from argparse import Namespace
 
 from test_sync import Workspace, IDS
+from agent_session_sync import engine as engine_module
 from agent_session_sync.adapters import FileAdapter, CommandAdapter
 from agent_session_sync.automation import edit_hooks
 from agent_session_sync.cli import main, hook, emit
@@ -196,6 +197,25 @@ class StateReviewTests(Workspace):
             stdin.close()
         # The stored spelling is resolved but not case-folded (Claude project names depend on it).
         self.assertEqual(engine.store.workspace("codex", "unicode-session"), resolved_workspace(str(self.project)))
+
+    def test_a_sync_that_died_before_it_moved_the_inbox_pointer_is_finished_by_the_next(self):
+        engine = self.engine()
+        engine.sync(source="claude", destination="muse", days=None)
+        # A new title has no timestamp: this revision is not newer than the one the pointer names.
+        self.append(self.paths["claude"], {"type": "custom-title", "customTitle": "Another name", "sessionId": IDS["claude"]})
+        write = engine_module.atomic_write
+
+        def killed(path, *args, **options):
+            if str(path).endswith("latest.json"):
+                raise KeyboardInterrupt
+            return write(path, *args, **options)
+        with mock.patch.object(engine_module, "atomic_write", killed), self.assertRaises(KeyboardInterrupt):
+            engine.sync(source="claude", destination="muse", days=None)
+        engine = self.engine()
+        item, = engine.sync(source="claude", destination="muse", days=None)
+        pointer = json.loads(engine.inbox_path(item["destination"], item["workspace"]).read_text(encoding="utf-8"))
+        self.assertEqual(pointer["id"], item["id"])
+        self.assertEqual(engine.sync(source="claude", destination="muse", days=None), [])
 
     def test_explicit_new_session_does_not_reinject_old_context(self):
         engine = self.engine()

@@ -965,7 +965,6 @@ class Engine:
                     expected = digest(Path(path).read_bytes())
             atomic_write(path, data, expected=expected)
         result = dict(item, state="complete")
-        self.store.save_transfer(result)
         pointer = self.inbox_path(item["destination"], item["workspace"])
         try:
             old = json.loads(pointer.read_text(encoding="utf-8-sig"))
@@ -979,6 +978,8 @@ class Engine:
             if self.pointers is not None:
                 self.pointers.pop((item["destination"], self.normalized(item["workspace"])), None)
             atomic_write(pointer, json_bytes(result), replace=True)
+        # Last: what was cut off before this is done again by the next sync.
+        self.store.save_transfer(result)
         return dict(result, continued=True) if continued else result
 
     def adopted(self, path, item):
