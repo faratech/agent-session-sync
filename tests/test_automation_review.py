@@ -4,15 +4,18 @@ import io
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
+import unittest
+import venv
 from pathlib import Path
 from unittest import mock
 
 from test_sync import Workspace
-from agent_session_sync import legacy, memory_sync
+from agent_session_sync import automation, legacy, memory_sync
 from agent_session_sync.adapters import Muse
-from agent_session_sync.automation import setup, edit_hooks, command_is_ours
+from agent_session_sync.automation import setup, edit_hooks, command_is_ours, entry_command, shell_command
 from agent_session_sync.cli import main
 from agent_session_sync.discovery import Installation, load_config
 from agent_session_sync.io import SyncError, json_bytes, resolved_workspace
@@ -82,6 +85,123 @@ class AutomationReviewTests(Workspace):
                 self.assertEqual(cron_owner("*/2 * * * * " + command), expected)
         self.assertIsNone(cron_owner("# agent-session-sync-unrelated"))
         self.assertEqual(cron_owner("@reboot python -m agent_session_sync"), SESSION)
+
+    # Names sys.executable can have that were not recognized: free-threaded, debug, architecture and PyPy builds.
+    INTERPRETERS = ("python3.14t", "python3.13d", "python3.14td", "python_d.exe", "pythonw_d.exe", "python3.14t.exe",
+                    "python3.13-intel64", "pypy3.10", "pypy3.10.exe", "graalpy", "graalpy24.1")
+
+    def hook_commands(self, data):
+        """Every command in a settings file that is ours."""
+        found = []
+        def walk(value):
+            if isinstance(value, dict):
+                found.extend(v for k, v in value.items() if k in ("command", "bash", "powershell") and command_owner(v) == SESSION)
+                value = list(value.values())
+            for item in value if isinstance(value, list) else ():
+                walk(item)
+        walk(json.loads(data))
+        return found
+
+    def test_every_interpreter_build_is_recognized_as_ours(self):
+        for name in self.INTERPRETERS:
+            argv = ["/opt/python/bin/" + name, "/opt/agent-session-sync.py", "--state-dir", "/data"]
+            self.assertEqual(cron_owner("*/2 * * * * " + shell_command(argv + ["sync"], windows=False)), SESSION, name)
+            for harness in ("claude", "agy", "muse", "copilot"):
+                with self.subTest(interpreter=name, harness=harness):
+                    adapter = self.adapters[harness]
+                    path, _, data, _ = edit_hooks(adapter, argv)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+                    self.assertFalse(edit_hooks(adapter, argv)[3])
+                    _, _, removed, changed = edit_hooks(adapter, argv, uninstall=True)
+                    self.assertTrue(changed)
+                    self.assertNotIn("agent-session-sync", removed.decode("utf-8"))
+                    path.unlink()
+        for name in ("python3-config", "pythonista", "python.sh", "pytest", "pyenv", "ipython", "python-wrapper", "pypy-c-wrapper"):
+            self.assertIsNone(command_owner([name, "/opt/agent-session-sync.py"]), name)
+
+    def packaged(self, virtual):
+        """entry_command() of an installed package, which has no checkout script beside it."""
+        package = self.base / "site-packages" / "agent_session_sync"
+        with mock.patch.object(automation, "__file__", str(package / "automation.py")), \
+             mock.patch.object(legacy, "__file__", str(package / "legacy.py")), \
+             mock.patch.object(sys, "prefix", "/environment" if virtual else sys.base_prefix):
+            return entry_command()
+
+    def test_packaged_commands_never_put_the_working_directory_on_the_import_path(self):
+        self.assertEqual(self.packaged(True), [sys.executable, "-I", "-m", "agent_session_sync"])
+        script = str(self.base / "site-packages" / "agent_session_sync" / "compat.py")
+        self.assertEqual(self.packaged(False), [sys.executable, script])
+        for argv in (self.packaged(True), self.packaged(False)):
+            self.assertEqual(command_owner(argv + ["hook"]), SESSION)
+            self.assertEqual(command_owner(shell_command(argv + ["hook"])), SESSION)
+
+    def test_packaged_hooks_run_in_a_project_with_modules_named_like_the_standard_library(self):
+        hostile = self.base / "hostile"
+        hostile.mkdir()
+        for name in ("datetime", "copy", "json", "random"):
+            (hostile / (name + ".py")).write_text("raise SystemExit('imported from the project')\n")
+        source = Path(automation.__file__).resolve().parent
+        site = self.base / "site-packages"
+        shutil.copytree(str(source), str(site / "agent_session_sync"), ignore=shutil.ignore_patterns("__pycache__"))
+        environment = self.base / "environment"
+        venv.create(str(environment), with_pip=False, symlinks=os.name != "nt")
+        python = str(environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
+        library = subprocess.run([python, "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                                 check=True, capture_output=True, text=True).stdout.strip()
+        shutil.copytree(str(site / "agent_session_sync"), str(Path(library) / "agent_session_sync"))
+        ask = "import json; from agent_session_sync.automation import entry_command; print(json.dumps(entry_command()))"
+        isolated = json.loads(subprocess.run([python, "-c", ask], cwd=str(self.base), check=True, capture_output=True, text=True).stdout)
+        self.assertEqual(isolated[1:], ["-I", "-m", "agent_session_sync"])
+        # PYTHONPATH stands in for the user site directory of a `pip install --user`.
+        for command, env in ((isolated, os.environ), (self.packaged(False), dict(os.environ, PYTHONPATH=str(site)))):
+            with self.subTest(command=command):
+                result = subprocess.run(command + ["--state-dir", str(self.state), "hook", "--harness", "claude", "--event", "stop", "--dry-run"],
+                                        input="{}", cwd=str(hostile), env=env, capture_output=True, text=True, timeout=120)
+                self.assertEqual((result.returncode, result.stdout.strip()), (0, "{}"), result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "cron is POSIX-only")
+    def test_old_module_commands_are_replaced_by_install_and_removed_by_uninstall(self):
+        unrelated = "10 * * * * /usr/bin/unrelated-task"
+        harnesses = ("claude", "agy", "muse", "copilot")
+        for old_python in ("/opt/tools/bin/python", "/opt/tools/bin/python3.14t"):
+            old = [old_python, "-m", "agent_session_sync", "--state-dir", str(self.state)]
+            for virtual in (True, False):
+                new = self.packaged(virtual)
+                lines = [unrelated, "# agent-session-sync — old", "*/2 * * * * " + shell_command(old + ["sync", "--quiet"]) + " >> /tmp/x.log 2>&1"]
+                def write(value):
+                    lines[:] = value
+                def seed():
+                    for name in harnesses:
+                        path = Path(self.adapters[name].options["settings"])
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        if path.exists():
+                            path.unlink()
+                        path.write_bytes(edit_hooks(self.adapters[name], old)[2])
+                def installed():
+                    return {name: self.hook_commands(Path(self.adapters[name].options["settings"]).read_bytes()) for name in harnesses}
+                with self.subTest(old=old_python, virtual=virtual), mock.patch.object(automation, "entry_command", return_value=new), \
+                     mock.patch.object(automation.shutil, "which", return_value="/usr/bin/crontab"), \
+                     mock.patch.object(legacy, "_crontab_read", side_effect=lambda: list(lines)), \
+                     mock.patch.object(legacy, "_crontab_write", side_effect=write):
+                    seed()
+                    for commands in installed().values():
+                        self.assertTrue(commands and all(old_python in c for c in commands))
+                    counts = {name: len(commands) for name, commands in installed().items()}
+                    setup(self.adapters, self.state, {})
+                    self.assertEqual({name: len(commands) for name, commands in installed().items()}, counts)
+                    for commands in installed().values():
+                        self.assertFalse([c for c in commands if old_python in c])
+                    self.assertEqual(len(lines), 3)
+                    self.assertIn(shell_command(new + ["--state-dir", str(self.state)]), lines[2])
+                    self.assertEqual(setup(self.adapters, self.state, {}), [])
+                    setup(self.adapters, self.state, {}, uninstall=True)
+                    self.assertEqual((set(map(len, installed().values())), lines), ({0}, [unrelated]))
+                    # Uninstall also recognizes the old commands themselves.
+                    seed()
+                    lines.append("*/2 * * * * " + shell_command(old + ["sync", "--quiet"]))
+                    setup(self.adapters, self.state, {}, uninstall=True)
+                    self.assertEqual((set(map(len, installed().values())), lines), ({0}, [unrelated]))
 
     def test_legacy_entry_point_never_uses_old_network_updater(self):
         # --update delegates to the supported installer (install.py), never v1's script replacement.

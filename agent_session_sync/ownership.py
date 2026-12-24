@@ -21,6 +21,12 @@ def _script_owner(value):
     return None
 
 
+# Lowercase names sys.executable can have: free-threaded and debug builds (python3.14t, python3.13d,
+# python_d.exe), macOS and Windows architecture suffixes, versioned PyPy and GraalPy.
+INTERPRETER = re.compile(r"(?:pythonw?(?:\d+(?:\.\d+)*)?(?:td?|d)?(?:_d)?(?:-(?:intel64|arm64|32|64))?"
+                         r"|pypy\d*(?:\.\d+)*w?|graalpy\d*(?:\.\d+)*|py)(?:\.exe)?")
+
+
 # env options that take a separate value (GNU and BSD spellings).
 ENV_VALUE_OPTIONS = {"-u", "--unset", "-C", "--chdir", "-P", "-a", "--argv0"}
 
@@ -92,7 +98,7 @@ def _args_owner(args):
     direct = _script_owner(args[0])
     if direct:
         return direct
-    if not re.fullmatch(r"(?:pythonw?(?:\d+(?:\.\d+)*)?|pypy\d*|py)(?:\.exe)?", _basename(args[0])):
+    if not INTERPRETER.fullmatch(_basename(args[0])):
         return None
     index = 1
     while index < len(args):

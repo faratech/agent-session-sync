@@ -26,7 +26,14 @@ def entry_command():
     checkout = Path(__file__).resolve().parent.parent / "agent-session-sync.py"
     if checkout.is_file():
         return [sys.executable, str(checkout)]
-    return [sys.executable, "-m", "agent_session_sync"]
+    # Hooks run in the user's project and cron in the home directory. Plain -m would import
+    # a json.py or datetime.py lying there, so neither form puts that directory on sys.path.
+    if sys.prefix != sys.base_prefix:
+        # A uv or pipx environment. A script path would name its Python version and go stale
+        # when it is rebuilt; Python then exits 2, which stops an agent from finishing.
+        return [sys.executable, "-I", "-m", "agent_session_sync"]
+    # Isolated mode would also hide a `pip install --user` copy.
+    return [sys.executable, legacy.script_path()]
 
 
 def shell_command(argv, windows=None, powershell=False):
