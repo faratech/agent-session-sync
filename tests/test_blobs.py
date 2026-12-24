@@ -62,7 +62,7 @@ class ArchiveFormatTests(BlobWorkspace):
             raw = archive.read_bytes()
             self.assertLess(len(raw), MIN_BLOB_CHARS, "the archive no longer inlines images")
             stored = json.loads(raw)
-            self.assertEqual(stored["archive_version"], 2)
+            self.assertEqual(stored["archive_version"], 3)
             for entry in stored["blobs"]:
                 node = stored
                 for step in entry["path"]:
@@ -78,7 +78,7 @@ class ArchiveFormatTests(BlobWorkspace):
         self.assertEqual((self.state / "archives" / "blobs" / (sha + ".png")).read_bytes(), first_image)
         engine.sync(destination="claude")   # the other fixture conversations
         files = {str(p): p.read_bytes() for p in self.state.rglob("*") if p.is_file() and p.suffix != ".sqlite3"}
-        self.assertEqual(engine.sync(destination="claude"), [], "a v2 archive is recognized as complete")
+        self.assertEqual(engine.sync(destination="claude"), [], "the archive is recognized as complete")
         self.assertEqual(engine.handoff(second_session, "claude")["id"], second["id"])
         self.assertEqual({str(p): p.read_bytes() for p in self.state.rglob("*") if p.is_file() and p.suffix != ".sqlite3"}, files)
 
@@ -92,11 +92,11 @@ class ArchiveFormatTests(BlobWorkspace):
         self.assertEqual(Path(item["archive"]).read_bytes(), json_bytes(session.to_dict()))
         self.assertEqual(self.blobs(), [])
 
-    def test_a_continuation_is_rebuilt_from_a_version_2_parent(self):
+    def test_a_continuation_is_rebuilt_from_a_parent_with_images(self):
         engine = self.engine()
         session = self.screenshot("codex", png("parent"), "shot")
         item = engine.handoff(session, "claude")
-        self.assertEqual(json.loads(Path(item["archive"]).read_bytes())["archive_version"], 2)
+        self.assertEqual(json.loads(Path(item["archive"]).read_bytes())["archive_version"], 3)
         target = Path(item["target"])
         records, _, _ = read_records(target)
         self.append(target, {"type": "user", "uuid": "continued", "parentUuid": records[-1]["uuid"],
@@ -155,7 +155,7 @@ class ArchiveFormatTests(BlobWorkspace):
         self.assertTrue(blob.is_file())
         self.assertEqual(read_archive(engine.archive_path(session)), session.to_dict())
 
-    def test_import_accepts_a_version_2_archive(self):
+    def test_import_accepts_an_archive_with_images(self):
         engine = self.engine()
         session = self.screenshot("codex", png("import"), "shot")
         item = engine.handoff(session, "claude")
@@ -168,7 +168,7 @@ class ArchiveFormatTests(BlobWorkspace):
         imported = self.engine().select(key)
         self.assertEqual(imported.events, session.events)
         archive = self.engine().archive_path(imported)
-        self.assertEqual(json.loads(archive.read_bytes())["archive_version"], 2)
+        self.assertEqual(json.loads(archive.read_bytes())["archive_version"], 3)
 
 
 class BlobPruneTests(BlobWorkspace):
@@ -233,7 +233,7 @@ class BlobPruneTests(BlobWorkspace):
         report = compact_archives(self.state)
         self.assertEqual((report["archives_converted"], report["blobs_written"]), (1, 1))
         self.assertLess(report["archive_bytes_after"], report["archive_bytes_before"])
-        self.assertEqual(json.loads(archive.read_bytes())["archive_version"], 2)
+        self.assertEqual(json.loads(archive.read_bytes())["archive_version"], 3)
         self.assertEqual(archive.stat().st_mtime_ns, stamp, "prune orders snapshots by modification time")
         self.assertEqual(read_archive(archive), session.to_dict())
         self.assertNotIn(b"archive_version", plain.read_bytes())

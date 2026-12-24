@@ -30,7 +30,7 @@ Files are identified by their conversation and revision (or transfer), never by 
 path the ledger recorded, so a state directory that was moved or is reached through a symlink
 keeps what it must.
 
-Images a version 2 archive stores in archives/blobs are removed once no remaining
+Images that archives store in archives/blobs are removed once no remaining
 archive references them and they are older than SETTLE_SECONDS, so a blob a sync
 has just written for an archive it has not written yet is never collected.
 """

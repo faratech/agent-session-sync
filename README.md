@@ -344,30 +344,48 @@ writes a complete archive.
 ### Archive format
 
 An archive is `archives/<conversation>/<revision>.json`, the complete portable
-session (schema version 1), with a readable `.md` beside it. Conversations with
-screenshots used to repeat the same base64 images in every snapshot, so archive
-format version 2 stores each inline `data:image/...;base64,` string of 64 KB or
-more once, as the decoded image file `archives/blobs/<sha256>.<ext>`, and puts the
-blob's path relative to the archive file where the string was. A top-level
-`blobs` list names every replaced value:
+session (schema version 1), with a readable `.md` beside it. It is ordinary
+uncompressed JSON. Archive format version 3 stores nothing large twice:
+
+- **Images.** Screenshots used to repeat in every snapshot of a conversation. Each
+  inline image of 64 KB or more is stored once, as the decoded image file
+  `archives/blobs/<sha256>.<ext>`, and the blob's path relative to the archive file
+  takes its place. An image is a `data:image/...;base64,` string or the `data` of a
+  `{"type": "base64", "media_type": "image/..."}` source, as Claude records it. The
+  top-level `blobs` list names every replaced value.
+- **Tool results.** The text of a tool result (`text`) is mostly a copy of the result
+  as the harness recorded it (`data.output`). Such an event has
+  `"text_from": "data.output"` and no `text`: read the output there.
 
 ```json
 {
-  "archive_version": 2,
+  "archive_version": 3,
   "blobs": [{"path": ["events", 3, "data", "output", 1, "image_url"],
              "file": "../blobs/<sha256>.png",
              "prefix": "data:image/png;base64,",
              "sha256": "<sha256>"}],
-  "events": [...],
+  "events": [{"kind": "tool_result", "text_from": "data.output",
+              "data": {"output": "42 tests passed ..."}, ...}, ...],
   "schema_version": 1
 }
 ```
 
-To restore the session, replace each listed value with `prefix` plus the base64 of
-the file; only listed paths are references. An archive without such images is
-written exactly as version 1, and version 1 archives still load. A missing or
-changed blob is an error. `import` accepts either format and resolves blobs beside
-the file given. The `.md` transcripts are unchanged.
+To restore the session, first replace each listed value with `prefix` (empty for a
+base64 source) plus the base64 of the file; only listed paths are references. Then
+the text of an event with `text_from` is its `data.output` if that is a string. For a
+list it is the text of its items, without the empty ones, joined by line breaks; for a
+`text`, `input_text` or `output_text` block it is the block's `text`, and for another
+object that of its `content`. This rule belongs to version 3 and does not change.
+Sync applies it before it leaves a text out, and stores the text (as it does one under
+64 characters) when the result is not exactly the same.
+
+An archive with nothing to move or leave out is written exactly as version 1.
+Archives of version 1 and of version 2 (releases 2.2.0 to 2.4.0: `data:image/` strings
+only) still load, and one that exists for a revision is kept as it is. A missing or
+changed blob is an error, and so is a version that a release does not know: it refuses
+such an archive and never overwrites it. `import` accepts every version and resolves
+blobs beside the file given. `export` always writes the version 1 session, which older
+releases can import. The `.md` transcripts are the same in all versions.
 
 ### Retention
 
@@ -399,8 +417,8 @@ agent-session-sync prune --compact-store    # also convert older archives and co
 ```
 
 `--compact-store` is a one-time conversion for state written by earlier releases.
-Under the sync lock it rewrites version 1 archives that inline large images as
-version 2 (checking that each restores the same session, and keeping its
+Under the sync lock it rewrites archives of versions 1 and 2 as version 3 where that
+makes them smaller (checking that each restores the same session, and keeping its
 modification time), compresses large index rows, and runs `VACUUM`. New archives
 and rows are written compactly without it. Image blobs no archive references are
 removed by prune once they are an hour old.

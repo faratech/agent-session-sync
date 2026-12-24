@@ -98,7 +98,7 @@ def parser():
                          help="retention window for archive snapshots and handoff folders (default: retention_days in the "
                               "config, else 3); superseded imports nobody resumed go after an hour (see prune_native_copies)")
     command.add_argument("--compact-store", action="store_true",
-                         help="also move inline images out of older archives and compress the index (one-time conversion)")
+                         help="also convert older archives to the current, smaller format and compress the index (one-time conversion)")
     subs.add_parser("clean-imports", parents=[common],
                     help="remove unused imports of conversations that sync leaves out now (see --dry-run)")
     command = subs.add_parser("update", parents=[common], help="update this install to the newest release and refresh its automation")
@@ -1010,7 +1010,7 @@ def run_locked(args, adapters, config, directory, wait=0):
                     source_sha = session.source_sha
                 else:
                     raw = Path(args.file).read_bytes()
-                    # An archive file of either format can be imported; v2 blobs resolve beside it.
+                    # An archive file of any version can be imported; its blobs resolve beside it.
                     session = Session.from_dict(internalize(loads(raw), args.file))
                     source_sha = digest(raw)
                 if args.project:
@@ -1095,7 +1095,7 @@ def run_locked(args, adapters, config, directory, wait=0):
                     # Runs under the sync lock taken above, so no scheduled sync writes meanwhile.
                     report.update(compact_archives(directory, args.dry_run))
                     report.update(engine.store.compact())
-                    text += "\n{}{} archive(s) with inline images ({:.1f} MB -> {:.1f} MB); {} {} index row(s); index {:.1f} MB -> {:.1f} MB".format(
+                    text += "\n{}{} archive(s) to the current format ({:.1f} MB -> {:.1f} MB); {} {} index row(s); index {:.1f} MB -> {:.1f} MB".format(
                         "Would convert " if args.dry_run else "Converted ", report["archives_converted"],
                         report["archive_bytes_before"] / 1e6, report["archive_bytes_after"] / 1e6,
                         "would compress" if args.dry_run else "compressed", report["index_rows_compressed"],
