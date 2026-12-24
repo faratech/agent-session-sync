@@ -422,7 +422,8 @@ class Store:
     def compressed_twin(self, key, path, stat):
         """The cached parse of the plain rollout Codex compressed into path (same mtime, same
         parser inputs), moved to path; None when there is none."""
-        row = self.db.execute("SELECT source_path, stat, document FROM sessions WHERE key=?", (key,)).fetchone()
+        # The document can be many megabytes: it is only loaded once everything else matches.
+        row = self.db.execute("SELECT source_path, stat FROM sessions WHERE key=?", (key,)).fetchone()
         if not row or row[0] != plain_path(path):
             return None
         try:
@@ -435,8 +436,10 @@ class Store:
         # also be exactly as long as the plain file that was parsed.
         if type(old[1]) is not int or zstd_content_size(path) != old[1]:
             return None
+        document = self.db.execute("SELECT document FROM sessions WHERE key=? AND source_path=? AND stat=?",
+                                   (key, row[0], row[1])).fetchone()
         try:
-            value = load_document(row[2])
+            value = load_document(document[0]) if document else None
         except ValueError:
             return None
         if not isinstance(value, dict):

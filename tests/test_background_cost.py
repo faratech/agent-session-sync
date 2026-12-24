@@ -104,6 +104,32 @@ class IndexOpen(Workspace):
         self.assertEqual(index.read_bytes(), before)  # the header counts every write transaction
 
 
+class CompressedTwin(Workspace):
+    def test_the_document_is_loaded_only_when_path_stamp_and_size_match(self):
+        """#184"""
+        store = Store(self.state)
+        self.addCleanup(store.close)
+        session = self.read("codex")
+        plain, inputs = self.paths["codex"], ["parser inputs", []]
+        store.remember(session, [1000, 5000] + inputs)
+        compressed = plain.with_name(plain.name + ".zst")
+        statements = []
+        store.db.set_trace_callback(statements.append)
+
+        def twin(path=compressed, size=5000, stamp=(1000, 700)):
+            # The magic number and a frame header that declares the content size in four bytes.
+            Path(path).write_bytes(b"\x28\xb5\x2f\xfd\xa0" + size.to_bytes(4, "little"))
+            del statements[:]
+            return store.compressed_twin(session.key, str(path), list(stamp) + inputs)
+        for case in ({"path": plain.with_name("another.jsonl.zst")}, {"stamp": (1001, 700)}, {"size": 5001}):
+            with self.subTest(case):
+                self.assertIsNone(twin(**case))
+                self.assertTrue(statements)
+                self.assertEqual([sql for sql in statements if "document" in sql], [])
+        self.assertEqual(twin()["events"], json.loads(json.dumps(session.document()))["events"])
+        self.assertIsNotNone(store.cached(session.key, str(compressed), [1000, 700] + inputs), "the parse moved to the compressed file")
+
+
 class Imports(unittest.TestCase):
     def test_a_hook_does_not_import_the_package_scanner_or_an_http_stack(self):
         """#185"""
