@@ -514,6 +514,13 @@ class Store:
         row = self.db.execute("SELECT document FROM transfers WHERE id=?", (transfer_id,)).fetchone()
         return self.located(loads(row[0])) if row else None
 
+    def route_transfer(self, transfer_id, source_key, destination):
+        """(the transfer or None, whether it is the one previous() finds for this route)."""
+        row = self.db.execute("""
+            SELECT document, rowid=(SELECT max(rowid) FROM transfers WHERE source_key=? AND destination=?)
+            FROM transfers WHERE id=?""", (source_key, destination, transfer_id)).fetchone()
+        return (self.located(loads(row[0])), bool(row[1])) if row else (None, False)
+
     def previous(self, source_key, destination):
         row = self.db.execute("SELECT document FROM transfers WHERE source_key=? AND destination=? ORDER BY rowid DESC LIMIT 1",
                               (source_key, destination)).fetchone()

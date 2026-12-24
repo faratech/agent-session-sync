@@ -16,6 +16,7 @@ from test_review_round import CliWorkspace
 from test_sync import IDS, Workspace
 from agent_session_sync import cli, discovery
 from agent_session_sync import engine as engine_module
+from agent_session_sync import store as store_module
 from agent_session_sync.io import normalized_workspace
 from agent_session_sync.model import Session, instant
 from agent_session_sync.store import Store
@@ -249,6 +250,23 @@ class IdleScan(Workspace):
             with mock.patch.object(adapter, "read", wraps=adapter.read) as read:
                 self.assertEqual(engine.sync(days=None), [])
             self.assertEqual([call[0][0].path for call in read.call_args_list], [str(renamed), str(self.paths["codex"])])
+
+
+    def test_a_complete_route_costs_one_query_and_one_decoded_transfer(self):
+        engine, statements, decoded = self.settled(), [], []
+
+        def loads(value):
+            decoded.append(value)
+            return original(value)
+        original = store_module.loads
+        engine.store.db.set_trace_callback(statements.append)
+        with mock.patch.object(store_module, "loads", loads), mock.patch.object(engine, "complete", wraps=engine.complete) as complete:
+            self.assertEqual(engine.sync(days=None), [])
+        routes = complete.call_count
+        self.assertGreater(routes, len(self.adapters))
+        self.assertEqual(len([sql for sql in statements if "FROM transfers WHERE id" in " ".join(sql.split())]), routes)
+        self.assertEqual(len([sql for sql in statements if "ORDER BY rowid" in sql]), 0)
+        self.assertEqual(len(decoded), routes)
 
 
 class CompressedTwin(Workspace):

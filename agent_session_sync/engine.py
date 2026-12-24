@@ -1161,9 +1161,9 @@ class Engine:
                     # A context destination gets what its start hook injects (sized to its hook output).
                     route_budget = budget if target.native_import else injection_budget(target, budget)
                     transfer_id = self.transfer_id(session, target.endpoint, target.native_import, route_budget, revision=revision)
-                    stored = self.store.transfer(transfer_id)
+                    stored, newest = self.store.route_transfer(transfer_id, session.key, target.endpoint)
                     if self.complete(stored):
-                        top = self.store.previous(session.key, target.endpoint)
+                        top = None if newest else self.store.previous(session.key, target.endpoint)
                         if not self.dry_run and top and top.get("source_revision") != revision:
                             # The source returned to this revision: its transfer is the route's
                             # newest again (prune keeps the newest, so it must not lose that place).
