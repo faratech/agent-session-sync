@@ -237,6 +237,40 @@ class ToolTextTests(FormatWorkspace):
                                {"id": "2", "kind": "assistant", "text": "Done."}, {"id": "3", "kind": "tool_call"}]}
         self.assertEqual([e.text for e in Session.from_dict(internalize(document, "x")).events], ["a\nb", "Done.", ""])
 
+    def test_a_reader_written_from_the_readme_finds_the_same_text(self):
+        """The README is all that other readers have. This one follows it, not output_text()."""
+        def text(value, around=0):
+            if isinstance(value, str):
+                return value
+            if around == 16 or not isinstance(value, (list, dict)):
+                return ""
+            if isinstance(value, list):
+                return "\n".join(filter(None, [text(item, around + 1) for item in value if isinstance(item, (str, dict))]))
+            if (value["type"] if "type" in value else value.get("kind")) in ("text", "input_text", "output_text"):
+                return value["text"] if isinstance(value.get("text"), str) else ""
+            return text(value.get("content"), around + 1)
+
+        def nested(levels, value):
+            for _ in range(levels):
+                value = {"content": value}
+            return value
+        long, base = "x" * MIN_TEXT_CHARS, self.read("codex")
+        block = {"type": "text", "text": long}
+        for value in ([["skipped" * 10], long], [{"kind": "text", "text": long}], [{"type": None, "kind": "text", "text": "no", "content": long}],
+                      nested(15, block), nested(16, block), nested(16, long), nested(17, long), nested(15, [block]), nested(14, [block, 5])):
+            with self.subTest(value=str(value)[-60:]):
+                self.assertEqual(output_text(value), text(value))
+                session = Session.from_dict(base.to_dict())
+                session.events.append(Event("last", "tool_result", output_text(value), data={"output": value}))
+                stored, restored = self.restored(session)
+                self.assertEqual(restored, session)
+                event = stored["events"][-1]
+                self.assertEqual(text(event["data"]["output"]) if "text_from" in event else event["text"], session.events[-1].text)
+        readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+        section = readme.split("### Archive format\n")[1].split("\n### ")[0]
+        for part in ("`type` (or `kind`, if it has no `type`)", "`content`", "Items other than strings and objects are skipped", "inside 16 others"):
+            self.assertIn(part, section)
+
     def test_random_sessions_are_restored_exactly(self):
         rng = random.Random(196)
 

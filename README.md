@@ -376,12 +376,19 @@ uncompressed JSON. Archive format version 3 stores nothing large twice:
 
 To restore the session, first replace each listed value with `prefix` (empty for a
 base64 source) plus the base64 of the file; only listed paths are references. Then
-the text of an event with `text_from` is its `data.output` if that is a string. For a
-list it is the text of its items, without the empty ones, joined by line breaks; for a
-`text`, `input_text` or `output_text` block it is the block's `text`, and for another
-object that of its `content`. This rule belongs to version 3 and does not change.
-Sync applies it before it leaves a text out, and stores the text (as it does one under
-64 characters) when the result is not exactly the same.
+the text of an event with `text_from` is the text of its `data.output`:
+
+- The text of a string is the string.
+- The text of a list is that of its items, without the empty ones, joined by line
+  breaks. Items other than strings and objects are skipped, also a list in a list.
+- An object whose `type` (or `kind`, if it has no `type`) is `text`, `input_text` or
+  `output_text` is a text block: its text is its `text`, if that is a string.
+- The text of any other object is that of its `content`.
+- Everything else has an empty text, and so has a list or object inside 16 others.
+
+This rule belongs to version 3 and does not change. Sync applies it before it leaves a
+text out, and stores the text (as it does one under 64 characters) when the result is
+not exactly the same.
 
 An archive with nothing to move or leave out is written exactly as version 1.
 Archives of version 1 and of version 2 (releases 2.2.0 to 2.4.0: `data:image/` strings
