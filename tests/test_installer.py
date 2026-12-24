@@ -335,7 +335,11 @@ class UpdateInPlaceTests(unittest.TestCase):
         self.env = {"HOME": str(self.home), "PATH": str(bin_dir) + os.pathsep + "/usr/bin:/bin",
                     "XDG_DATA_HOME": str(self.home / ".local/share"), "XDG_CONFIG_HOME": str(self.home / ".config"),
                     "XDG_STATE_HOME": str(self.home / ".local/state"), "AGENT_SESSION_SYNC_STATE_DIR": str(self.state),
-                    "CRONTAB_FILE": str(self.crontab)}
+                    "CRONTAB_FILE": str(self.crontab), "PYTHONPATH": str(self.base / "site")}
+        # Root's default state directory is the real one, whatever HOME says. The installer and all it
+        # starts run as an ordinary user would, so none of them can refresh this machine's automation.
+        (self.base / "site").mkdir()
+        (self.base / "site/sitecustomize.py").write_text("import os\nos.geteuid = lambda: 1000\n")
 
     def tearDown(self):
         import shutil
