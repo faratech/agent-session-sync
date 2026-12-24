@@ -171,7 +171,7 @@ def detect(tree, state_dir=None):
         value = None if words[0] == "&" else _state_option(words)
         if value:
             path = Path(value).expanduser()
-            named[owner].setdefault(Path(os.path.realpath(str(path))), (path, place))
+            named[owner].setdefault(Path(os.path.realpath(str(path))), (path, []))[1].append(place)
         return owner
 
     def scan(paths):
@@ -206,6 +206,11 @@ def detect(tree, state_dir=None):
     # The automation keeps the directory its own commands name: the environment of this
     # shell can differ from the one that installed it.
     directories = list((named[ownership.SESSION] or named[ownership.MEMORY]).values())
+    if len(directories) > 1:
+        # Setup leaves the hooks of a harness that is gone as they are, so they can name an old one.
+        gone = {str(path) for name, path in (("claude", claude), ("agy", agy), ("copilot", copilot), ("muse", muse))
+                if not discovery.find_executable(name)}
+        directories = [entry for entry in directories if not gone.issuperset(entry[1])] or directories
     found["ambiguous"], found["assumed"] = [], False
     if state_dir:
         directory = Path(state_dir).expanduser()
@@ -426,8 +431,8 @@ def main(argv=None):
         found = detect(staged, args.state_dir)
         if found["ambiguous"] and not args.no_automation and (args.managed or not found["checkouts"]):
             say("cannot tell which state directory the existing automation uses. Its commands name:")
-            for directory, place in found["ambiguous"]:
-                say("  {} ({})".format(directory, place))
+            for directory, places in found["ambiguous"]:
+                say("  {} ({})".format(directory, ", ".join(sorted(set(places)))))
             say("Nothing was changed. Rerun with --state-dir PATH for the one to keep, or remove an entry left by an older install.")
             return 1
         say("existing automation: scheduler={scheduler} hooks={hooks} memories={memories} (state {state_dir})".format(**found))

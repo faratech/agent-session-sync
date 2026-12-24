@@ -22,8 +22,8 @@ def _script_owner(value):
 
 
 # Lowercase names sys.executable can have: free-threaded and debug builds (python3.14t, python3.13d,
-# python_d.exe), macOS and Windows architecture suffixes, versioned PyPy and GraalPy.
-INTERPRETER = re.compile(r"(?:pythonw?(?:\d+(?:\.\d+)*)?(?:td?|d)?(?:_d)?(?:-(?:intel64|arm64|32|64))?"
+# python3.13-dbg, python_d.exe), macOS and Windows architecture suffixes, versioned PyPy and GraalPy.
+INTERPRETER = re.compile(r"(?:pythonw?(?:\d+(?:\.\d+)*)?(?:td?|d)?(?:_d)?(?:-(?:intel64|arm64|32|64|dbg|debug))?"
                          r"|pypy\d*(?:\.\d+)*w?|graalpy\d*(?:\.\d+)*|py)(?:\.exe)?")
 
 

@@ -330,6 +330,17 @@ class UpdateInPlaceTests(unittest.TestCase):
         self.assertTrue(all(str(state) in command and str(stale) not in command for command in self.commands()))
         self.install("--managed")
 
+    def test_a_hook_file_of_a_harness_that_is_gone_does_not_stop_the_update(self):
+        """Setup leaves it as it is, so it can name a directory automation has moved away from."""
+        state = self.base / "custom"
+        self.custom_install(state)
+        stale = self.home / ".copilot/hooks/agent-session-sync.json"
+        stale.parent.mkdir(parents=True)
+        command = "/usr/bin/python3 /old/agent-session-sync.py --state-dir {} hook --harness copilot --event stop".format(self.base / "old")
+        stale.write_text(json.dumps({"version": 1, "hooks": {"agentStop": [{"type": "command", "bash": command}]}}))
+        self.assertIn("(state {})".format(state), self.install("--managed"))
+        self.assertTrue(all(str(state) in command for command in self.commands()))
+
     def test_cli_only_machines_get_no_new_automation(self):
         self.assertIn("no automation found", self.install())
         self.assertFalse(self.crontab.exists())

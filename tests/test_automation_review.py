@@ -88,7 +88,7 @@ class AutomationReviewTests(Workspace):
 
     # Names sys.executable can have that were not recognized: free-threaded, debug, architecture and PyPy builds.
     INTERPRETERS = ("python3.14t", "python3.13d", "python3.14td", "python_d.exe", "pythonw_d.exe", "python3.14t.exe",
-                    "python3.13-intel64", "pypy3.10", "pypy3.10.exe", "graalpy", "graalpy24.1")
+                    "python3.13-intel64", "python3.13-dbg", "python3-debug", "pypy3.10", "pypy3.10.exe", "graalpy", "graalpy24.1")
 
     def hook_commands(self, data):
         """Every command in a settings file that is ours."""
@@ -117,24 +117,32 @@ class AutomationReviewTests(Workspace):
                     self.assertTrue(changed)
                     self.assertNotIn("agent-session-sync", removed.decode("utf-8"))
                     path.unlink()
-        for name in ("python3-config", "pythonista", "python.sh", "pytest", "pyenv", "ipython", "python-wrapper", "pypy-c-wrapper"):
+        for name in ("python3-config", "pythonista", "python.sh", "pytest", "pyenv", "ipython", "python-wrapper", "python3.13-dbg-config", "pypy-c-wrapper"):
             self.assertIsNone(command_owner([name, "/opt/agent-session-sync.py"]), name)
 
-    def packaged(self, virtual):
-        """entry_command() of an installed package, which has no checkout script beside it."""
-        package = self.base / "site-packages" / "agent_session_sync"
+    def packaged(self, where, version=sys.version_info):
+        """entry_command() of an installed package, which has no checkout script beside it:
+        in the interpreter's own site-packages, the user's, or elsewhere (PYTHONPATH)."""
+        library = self.base / "site-packages"
+        package = library / "agent_session_sync"
         with mock.patch.object(automation, "__file__", str(package / "automation.py")), \
              mock.patch.object(legacy, "__file__", str(package / "legacy.py")), \
-             mock.patch.object(sys, "prefix", "/environment" if virtual else sys.base_prefix):
+             mock.patch.object(automation.sys, "version_info", version), \
+             mock.patch.object(automation.site, "ENABLE_USER_SITE", True), \
+             mock.patch.object(automation.site, "getusersitepackages", return_value=str(library if where == "user" else self.base / "user")), \
+             mock.patch.object(automation.site, "getsitepackages", return_value=[str(library)] if where == "own" else []):
             return entry_command()
 
     def test_packaged_commands_never_put_the_working_directory_on_the_import_path(self):
-        self.assertEqual(self.packaged(True), [sys.executable, "-I", "-m", "agent_session_sync"])
-        script = str(self.base / "site-packages" / "agent_session_sync" / "compat.py")
-        self.assertEqual(self.packaged(False), [sys.executable, script])
-        for argv in (self.packaged(True), self.packaged(False)):
-            self.assertEqual(command_owner(argv + ["hook"]), SESSION)
-            self.assertEqual(command_owner(shell_command(argv + ["hook"])), SESSION)
+        script = [sys.executable, str(self.base / "site-packages" / "agent_session_sync" / "compat.py")]
+        for where, version, expected in (("own", (3, 8), [sys.executable, "-I", "-m", "agent_session_sync"]),
+                                         ("user", (3, 11), [sys.executable, "-P", "-m", "agent_session_sync"]),
+                                         ("user", (3, 10), script), ("elsewhere", (3, 13), script)):
+            with self.subTest(where=where, version=version):
+                argv = self.packaged(where, version)
+                self.assertEqual(argv, expected)
+                self.assertEqual(command_owner(argv + ["hook"]), SESSION)
+                self.assertEqual(command_owner(shell_command(argv + ["hook"])), SESSION)
 
     def test_packaged_hooks_run_in_a_project_with_modules_named_like_the_standard_library(self):
         hostile = self.base / "hostile"
@@ -154,11 +162,16 @@ class AutomationReviewTests(Workspace):
         isolated = json.loads(subprocess.run([python, "-c", ask], cwd=str(self.base), check=True, capture_output=True, text=True).stdout)
         self.assertEqual(isolated[1:], ["-I", "-m", "agent_session_sync"])
         # PYTHONPATH stands in for the user site directory of a `pip install --user`.
-        for command, env in ((isolated, os.environ), (self.packaged(False), dict(os.environ, PYTHONPATH=str(site)))):
+        outside = dict(os.environ, PYTHONPATH=str(site))
+        for command, env in ((isolated, os.environ), (self.packaged("user"), outside), (self.packaged("elsewhere"), outside)):
             with self.subTest(command=command):
                 result = subprocess.run(command + ["--state-dir", str(self.state), "hook", "--harness", "claude", "--event", "stop", "--dry-run"],
                                         input="{}", cwd=str(hostile), env=env, capture_output=True, text=True, timeout=120)
                 self.assertEqual((result.returncode, result.stdout.strip()), (0, "{}"), result.stderr)
+        # Uninstalled without removing its hooks: exit status 2 would stop an agent from finishing.
+        shutil.rmtree(str(Path(library) / "agent_session_sync"))
+        result = subprocess.run(isolated + ["hook", "--harness", "claude", "--event", "stop"], input="{}", cwd=str(hostile), capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 1, result.stderr)
 
     @unittest.skipIf(os.name == "nt", "cron is POSIX-only")
     def test_old_module_commands_are_replaced_by_install_and_removed_by_uninstall(self):
@@ -166,8 +179,8 @@ class AutomationReviewTests(Workspace):
         harnesses = ("claude", "agy", "muse", "copilot")
         for old_python in ("/opt/tools/bin/python", "/opt/tools/bin/python3.14t"):
             old = [old_python, "-m", "agent_session_sync", "--state-dir", str(self.state)]
-            for virtual in (True, False):
-                new = self.packaged(virtual)
+            for where in ("own", "user", "elsewhere"):
+                new = self.packaged(where)
                 lines = [unrelated, "# agent-session-sync — old", "*/2 * * * * " + shell_command(old + ["sync", "--quiet"]) + " >> /tmp/x.log 2>&1"]
                 def write(value):
                     lines[:] = value
@@ -180,7 +193,7 @@ class AutomationReviewTests(Workspace):
                         path.write_bytes(edit_hooks(self.adapters[name], old)[2])
                 def installed():
                     return {name: self.hook_commands(Path(self.adapters[name].options["settings"]).read_bytes()) for name in harnesses}
-                with self.subTest(old=old_python, virtual=virtual), mock.patch.object(automation, "entry_command", return_value=new), \
+                with self.subTest(old=old_python, where=where), mock.patch.object(automation, "entry_command", return_value=new), \
                      mock.patch.object(automation.shutil, "which", return_value="/usr/bin/crontab"), \
                      mock.patch.object(legacy, "_crontab_read", side_effect=lambda: list(lines)), \
                      mock.patch.object(legacy, "_crontab_write", side_effect=write):

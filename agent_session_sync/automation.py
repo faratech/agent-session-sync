@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import shutil
+import site
 import subprocess
 import sys
 import tempfile
@@ -25,13 +26,16 @@ def entry_command():
     checkout = Path(__file__).resolve().parent.parent / "agent-session-sync.py"
     if checkout.is_file():
         return [sys.executable, str(checkout)]
-    # Hooks run in the user's project and cron in the home directory. Plain -m would import
-    # a json.py or datetime.py lying there, so neither form puts that directory on sys.path.
-    if sys.prefix != sys.base_prefix:
-        # A uv or pipx environment. A script path would name its Python version and go stale
-        # when it is rebuilt; Python then exits 2, which stops an agent from finishing.
+    # Hooks run in the user's project and cron in the home directory. Plain -m would import a
+    # json.py or datetime.py lying there, so no form puts that directory on sys.path. The script
+    # is the last choice: once it is gone (pip uninstall, a rebuilt uv or pipx environment), Python
+    # exits 2, which stops an agent from finishing, where -m exits 1.
+    # The folder is resolved, not the file: uv can link the files of an environment into its cache.
+    folder = os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if folder in {os.path.realpath(path) for path in getattr(site, "getsitepackages", list)()}:
         return [sys.executable, "-I", "-m", "agent_session_sync"]
-    # Isolated mode would also hide a `pip install --user` copy.
+    if sys.version_info >= (3, 11) and site.ENABLE_USER_SITE and folder == os.path.realpath(site.getusersitepackages()):
+        return [sys.executable, "-P", "-m", "agent_session_sync"]  # isolated mode hides the user's site
     return [sys.executable, legacy.script_path()]
 
 
