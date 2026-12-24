@@ -268,6 +268,23 @@ class IdleScan(Workspace):
         self.assertEqual(len([sql for sql in statements if "ORDER BY rowid" in sql]), 0)
         self.assertEqual(len(decoded), routes)
 
+    def test_a_continued_conversation_is_dated_once(self):
+        engine = self.engine()
+        engine.sync(days=None)
+        target = next(self.base.glob("claude/projects/*/*[!2].jsonl"))
+        last = json.loads(target.read_text(encoding="utf-8").splitlines()[-1])
+        self.append(target, {"type": "user", "uuid": "continued", "parentUuid": last["uuid"], "cwd": str(self.project),
+                             "timestamp": "2026-10-17T11:00:00Z", "message": {"role": "user", "content": "Now add regression tests."}})
+        self.assertTrue(engine.sync(days=None))
+        dated, updated = [], Session.updated
+
+        def dating(session):
+            dated.append(session.key)
+            return updated.fget(session)
+        with mock.patch.object(Session, "updated", property(dating)):
+            self.assertEqual(engine.sync(days=None), [])
+        self.assertEqual(len(dated), 1, dated)
+
 
 class CompressedTwin(Workspace):
     def test_the_document_is_loaded_only_when_path_stamp_and_size_match(self):

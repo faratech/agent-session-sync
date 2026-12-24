@@ -143,7 +143,7 @@ def file_sha(path, chunk=1 << 20):
 def present(target):
     """A native target exists, possibly where Codex moved it (see io.native_places). One the user
     archived is not written again."""
-    return any(path.is_file() for path in native_places(target))
+    return os.path.isfile(target) or any(path.is_file() for path in native_places(target))
 
 
 # The header lines of a context that name files in the state directory (see render.compact). The
@@ -225,6 +225,16 @@ class SyncSummary:
     workspace: str
     updated: str
     revision: str
+
+
+def last_updated(session):
+    """session.updated of a session scan is done with. A full one compares the dates of all its
+    events for that: it keeps the result, for the order in scan and for the sync after it."""
+    if isinstance(session, SyncSummary):
+        return session.updated
+    if not hasattr(session, "last_updated"):
+        session.last_updated = session.updated  # transient, not a field
+    return session.last_updated
 
 
 class Engine:
@@ -482,7 +492,7 @@ class Engine:
                     result.append(session)
             except SyncError as exc:
                 self.errors.append("{}: {}".format(session.key, exc))
-        return sorted(result, key=lambda s: (instant(s.updated), s.key), reverse=True)
+        return sorted(result, key=lambda s: (instant(last_updated(s)), s.key), reverse=True)
 
     @staticmethod
     def read_ref(adapter, ref):
@@ -1136,7 +1146,7 @@ class Engine:
             try:
                 revision = session.revision if summarized else self.revision_of(session)
                 workspace_key = self.normalized(session.workspace)
-                updated_text = session.updated
+                updated_text = last_updated(session)
                 updated = instant(updated_text).timestamp() if updated_text else 0
             except (SyncError, ValueError, OverflowError) as exc:
                 self.errors.append("{}: {}".format(session.key, exc))
