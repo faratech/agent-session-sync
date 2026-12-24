@@ -203,6 +203,12 @@ class AutomationReviewTests(Workspace):
                     setup(self.adapters, self.state, {}, uninstall=True)
                     self.assertEqual((set(map(len, installed().values())), lines), ({0}, [unrelated]))
 
+    def test_importing_the_cli_does_not_load_the_http_client(self):
+        code = ("import sys; before = set(sys.modules); import agent_session_sync.cli; "
+                "print(sorted({'urllib.request', 'http.client'} & (set(sys.modules) - before)))")
+        result = subprocess.run([sys.executable, "-c", code], cwd=str(Path(__file__).resolve().parent.parent), capture_output=True, text=True)
+        self.assertEqual(result.stdout.strip(), "[]", result.stderr)
+
     def test_legacy_entry_point_never_uses_old_network_updater(self):
         # --update delegates to the supported installer (install.py), never v1's script replacement.
         self.assertFalse(hasattr(legacy, "do_update") or hasattr(legacy, "_fetch"))

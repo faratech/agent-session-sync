@@ -10,7 +10,6 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from xml.sax.saxutils import escape
 
 from . import legacy
 from .io import SyncError, atomic_write, digest, json_bytes
@@ -62,6 +61,8 @@ def schtasks_create(name, command, minutes):
     line = shell_command(command, windows=True)
     if len(line) <= SCHTASKS_TR_LIMIT:
         return ["schtasks", "/Create", "/TN", name, "/SC", "MINUTE", "/MO", str(minutes), "/F", "/TR", line], None
+    # Imported here because it loads urllib.request, which every hook would pay for.
+    from xml.sax.saxutils import escape
     start = datetime.now().replace(microsecond=0).isoformat()
     xml = (
         '<?xml version="1.0" encoding="UTF-16"?>\n'
