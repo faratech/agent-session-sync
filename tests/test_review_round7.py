@@ -188,6 +188,41 @@ class ForksAndSideChats(Workspace):
         with mock.patch.object(cli, "_first_zstd_line", return_value=payload):
             self.assertFalse(self.used())
 
+    def test_a_compressed_fork_split_across_frames_keeps_its_parent(self):
+        import sys
+        import types
+        fork_id = "01a1de7d-cade-79fc-92c2-000000000006"
+        fork = self.rollout.with_name("rollout-2026-11-20T11-00-00-" + fork_id + ".jsonl.zst")
+        part1 = ('{"type":"session_meta","payload":{"id":"' + fork_id + '",').encode("utf-8")
+        part2 = ('"history_base":{"thread_id":"' + self.native_id + '"}}}\n').encode("utf-8")
+        fork.write_bytes(part1 + b"|" + part2)
+
+        class FakeDecoder:
+            def __init__(self):
+                self.eof = False
+                self.unused_data = b""
+
+            def decompress(self, block):
+                if b"|" in block:
+                    head, tail = block.split(b"|", 1)
+                    self.eof = True
+                    self.unused_data = tail
+                    return head
+                self.eof = True
+                self.unused_data = b""
+                return block
+
+        class FakeDecompressor:
+            def decompressobj(self):
+                return FakeDecoder()
+
+        fake_zstandard = types.SimpleNamespace(
+            ZstdDecompressor=FakeDecompressor,
+            ZstdError=RuntimeError,
+        )
+        with mock.patch.dict(sys.modules, {"compression": None, "compression.zstd": None, "zstandard": fake_zstandard}):
+            self.assertTrue(self.used())
+
 
 class TornRecoveryChargesRealWork(Workspace):
     def test_a_wide_cut_record_still_yields_its_glued_successor(self):

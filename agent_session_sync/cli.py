@@ -447,17 +447,26 @@ def _first_zstd_line(path, limit=4 << 20):
             newline = data.find(b"\n")
             return data[:newline + 1] if newline >= 0 else data
         try:
-            reader = zstandard.ZstdDecompressor().stream_reader(stream)
+            decompressor = zstandard.ZstdDecompressor()
+            decoder = decompressor.decompressobj()
             buf = bytearray()
-            while len(buf) < limit:
-                chunk = reader.read(min(65536, limit - len(buf)))
-                if not chunk:
-                    break
-                newline = chunk.find(b"\n")
-                if newline >= 0:
-                    buf.extend(chunk[:newline + 1])
-                    return bytes(buf)
-                buf.extend(chunk)
+            for block in iter(lambda: stream.read(1024), b""):
+                while block:
+                    if decoder.eof:
+                        decoder = decompressor.decompressobj()
+                    chunk = decoder.decompress(block)
+                    if chunk:
+                        newline = chunk.find(b"\n")
+                        if newline >= 0:
+                            buf.extend(chunk[:newline + 1])
+                            return bytes(buf[:limit])
+                        remaining = limit - len(buf)
+                        buf.extend(chunk[:remaining])
+                        if len(buf) >= limit:
+                            return bytes(buf)
+                    block = decoder.unused_data
+            if not decoder.eof:
+                raise SyncError("cannot decompress {}: empty or truncated file".format(path))
         except (zstandard.ZstdError, EOFError, OSError) as exc:
             raise SyncError("cannot decompress {}: {}".format(path, exc))
         if not buf:
