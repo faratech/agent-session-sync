@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from .adapters import (Antigravity, BUILTINS, Codex, CommandAdapter, HOST_STARTED, PARSER_VERSION, SessionRef,
                        WORKSPACE_UNKNOWN, choose_title)
 from .blobs import Blob, UnsupportedArchive, archive_bytes, blob_dir, read_archive, references_from_file, write_blob
-from .io import (SharedArtifact, Streamed, SyncError, atomic_share, atomic_write, digest, file_pieces, file_sha, json_bytes, loads,
+from .io import (SharedArtifact, Streamed, SyncError, TranscriptTooLarge, atomic_share, atomic_write, digest, file_pieces, file_sha, json_bytes, loads,
                  native_places, normalized_workspace, resolved_workspace, utf8_pieces, zstd_available)
 from .model import MARKER, Session, Event, identity, instant, markdown_parts
 from .render import DEFAULT_BUDGET, RENDER_VERSION, compact, fits_hook_output, hook_output_limit, injection_budget, jsonl_bytes, native_plan
@@ -346,6 +346,10 @@ class Engine:
                                            if builtin else adapter.options]))
                 workspaces = adapter.workspaces() if isinstance(adapter, Antigravity) else None
                 missing = self.store.missing_rollouts() if isinstance(adapter, Codex) else {}
+                refused = self.store.refusals() if builtin else {}
+                if isinstance(adapter, Codex):
+                    adapter.refused_bases = self.store.refused_bases(endpoint, extra)
+                    bases = dict(adapter.refused_bases)
                 self.rollouts.pop(endpoint, None)
                 copies = functools.partial(self.rollout_copies, endpoint)
                 if selector is None:
@@ -354,6 +358,8 @@ class Engine:
                     for key in [key for key in missing if key.startswith(prefix) and key not in listed]:
                         self.store.note_missing_rollout(key, "")  # the thread is gone
                         del missing[key]
+                    for key in [key for key in refused if key.startswith(prefix) and key not in listed]:
+                        self.store.note_refusal(key)
             except OSError as exc:
                 self.errors.append("{}: {}".format(endpoint, exc))
                 continue
@@ -406,6 +412,11 @@ class Engine:
                     if cached is None and st and not force and absolute.endswith(".jsonl.zst"):
                         # Codex compressed the rollout this tool had parsed (it keeps the mtime): same content.
                         cached = self.store.compressed_twin(key, absolute, stamp)
+                    known = refused.get(key) if cached is None and st and not force else None
+                    if known and known[:2] == [absolute, extra] and (known[2:4] == [st.st_size, st.st_mtime_ns]
+                                                                     or absolute.endswith(".jsonl") and st.st_size >= known[2]):
+                        # JSONL only grows. Reading it up to the limit again takes seconds, on every pass.
+                        raise SyncError(known[4])
                     try:
                         session = Session.from_dict(cached) if cached else self.read_ref(adapter, ref)
                     except SyncError:
@@ -434,6 +445,8 @@ class Engine:
                         self.store.remember_workspace(session, stamp)
                         self.store.db.commit()
                     elif not cached:
+                        if key in refused:
+                            self.store.note_refusal(key)
                         self.store.remember(session, stamp)
                         # The transcript can name another session than its file does.
                         summaries.pop(session.key, None)
@@ -473,7 +486,11 @@ class Engine:
                 except (SyncError, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
                     if builtin and isinstance(exc, FileNotFoundError) and not os.path.lexists(ref.path):
                         continue  # deleted since it was listed, by its app or by a prune, or renamed
+                    if builtin and st and isinstance(exc, TranscriptTooLarge):
+                        self.store.note_refusal(key, [absolute, extra, st.st_size, st.st_mtime_ns, str(exc)])
                     self.errors.append("{}: {}".format(ref.path, exc))
+            if isinstance(adapter, Codex) and adapter.refused_bases != bases:
+                self.store.save_refused_bases(endpoint, extra, adapter.refused_bases)
         keys = {s.key for s in result}
         # Imports have no source file to stat; their newest event dates them.
         for session in imports:

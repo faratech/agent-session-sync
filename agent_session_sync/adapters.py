@@ -230,6 +230,12 @@ class Codex(Adapter):
         rb'|event_msg","payload":\{"type":"item_completed",(?:"\w+":"[^"\\]*",)*"item":\{"type":"(?!UserMessage")'
         rb')'), re.compile(rb'"type"\s*:\s*"(?:session_meta|response_item|event_msg)"'))
 
+    def __init__(self, installation, options=None):
+        super().__init__(installation, options)
+        # {rollout: [offset, room]}: its records up to there did not fit into that much. Finding that
+        # out takes as long as reading them; Engine.scan keeps it from one scan to the next.
+        self.refused_bases = {}
+
     def keeps_workspace(self, path, size):
         return not str(path).endswith(".zst")  # the first session_meta names the workspace
 
@@ -353,7 +359,14 @@ class Codex(Adapter):
                     issues.append(INHERITED_FILES_TOO_LARGE)
                     break
                 seen.add(rollout)
-                records, path = self.read_prefix(paths.get(rollout, []), end, issues, room)
+                left, known = room.limit - room.kept, self.refused_bases.get(rollout)
+                if known and end >= known[0] and left <= known[1]:
+                    raise TranscriptTooLarge("known to be too large")
+                try:
+                    records, path = self.read_prefix(paths.get(rollout, []), end, issues, room)
+                except TranscriptTooLarge:
+                    self.refused_bases[rollout] = [end, left]
+                    raise
                 head = next(r for r in records if r.get("type") == "session_meta")
                 segments.append([r for r in records if r.get("type") != "session_meta"])
                 provenance = head.get("agent_session_sync") or provenance

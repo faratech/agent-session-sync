@@ -595,6 +595,27 @@ class Store:
             if rollout:
                 self.db.execute("INSERT INTO metadata VALUES (?, ?)", ("missing:" + key, rollout))
 
+    def refusals(self):
+        """{source key: [path, parser inputs, size, mtime, error]} of the transcripts that were too large to read."""
+        rows = self.db.execute("SELECT key, value FROM metadata WHERE key >= 'oversized:' AND key < 'oversized;'")
+        return {key[len("oversized:"):]: json.loads(value) for key, value in rows}
+
+    def note_refusal(self, key, value=None):
+        with self.db:
+            self.db.execute("DELETE FROM metadata WHERE key=?", ("oversized:" + key,))
+            if value:
+                self.db.execute("INSERT INTO metadata VALUES (?, ?)", ("oversized:" + key, json.dumps(value)))
+
+    def refused_bases(self, endpoint, inputs):
+        """What Codex.refused_bases was at the last scan with these parser inputs."""
+        row = self.db.execute("SELECT value FROM metadata WHERE key=?", ("oversized-bases:" + endpoint,)).fetchone()
+        known = json.loads(row[0]) if row else [inputs, {}]
+        return known[1] if known[0] == inputs else {}
+
+    def save_refused_bases(self, endpoint, inputs, bases):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)", ("oversized-bases:" + endpoint, json.dumps([inputs, bases])))
+
     def notify_workspace(self, harness, session_id, workspace):
         self.db.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)",
                         ("workspace:{}:{}".format(harness, session_id), workspace))

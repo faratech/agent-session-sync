@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_session_sync import adapters as adapters_module, io as io_module
+from agent_session_sync import adapters as adapters_module, engine as engine_module, io as io_module
 from agent_session_sync.adapters import INHERITED_FILES_TOO_LARGE, INHERITED_TOO_LARGE, SessionRef
 from agent_session_sync.io import LEADING, SyncError, find_program, loads, read_records, zstd_available
 from test_codex_rollouts import FORK, SECOND, THREAD, position
@@ -489,6 +489,74 @@ class LargerThanWhatIsKept(Workspace):
             self.limits(sum(kept), sum(sizes))
             compress(first)
             self.assertEqual([event.text for event in self.read_codex(third).events], everything)
+
+    def opened(self, module):
+        """The names of the transcripts whose content a module reads, as they are read."""
+        names, blocks = [], io_module.content_blocks
+
+        def spy(path, *args):
+            names.append(Path(path).name)
+            return blocks(path, *args)
+        patch = mock.patch.object(module, "content_blocks", spy)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return names
+
+    def test_a_transcript_that_is_too_large_is_read_once_and_not_on_every_pass(self):
+        path = self.rollout(noise=self.noise())
+        self.limits(self.kept(path) - 1)
+        names = self.opened(io_module)
+
+        def passed(run=lambda engine: engine.sync(days=None)):
+            """(whether it was read, whether it was reported) by a process of its own."""
+            engine, names[:] = self.engine(), []
+            run(engine)
+            engine.close()
+            return path.name in names, [path.name in error and "read limit" in error for error in engine.errors] == [True]
+        self.assertEqual(passed(), (True, True))
+        self.assertEqual(passed(), (False, True))
+        self.assertEqual(passed(lambda engine: engine.incoming("muse", str(self.project))), (False, True))
+        with path.open("ab") as stream:
+            stream.write(self.message("user", "More") + b"\n")
+        self.assertEqual(passed(), (False, True))  # it only grew
+        self.assertEqual(passed(lambda engine: engine.scan(days=None, force=True)), (True, True))
+        self.adapters["codex"].options["workspace_map"] = {THREAD: str(self.project)}
+        self.assertEqual(passed(), (True, True))  # another parse
+        if zstd_available():
+            path = compress(path)
+            self.assertEqual([passed(), passed()], [(True, True), (False, True)])
+            os.utime(str(path), (1, 1))
+            self.assertEqual([passed(), passed()], [(True, True), (False, True)])
+            path.unlink()
+        path = self.rollout()  # another file in its place
+        self.assertEqual(passed(), (True, False))
+        engine = self.engine()
+        self.assertEqual((engine.errors, engine.store.refusals()), ([], {}))
+        self.rollout(noise=self.noise(), extra=[self.message("user", "x" * 9000)])
+        engine.sync(days=None)
+        self.assertEqual(len(engine.store.refusals()), 1)
+        path.unlink()
+        engine.sync(days=None)
+        self.assertEqual(engine.store.refusals(), {})
+
+    def test_history_that_is_too_large_is_read_once_and_not_on_every_pass(self):
+        noise = self.noise()
+        first = self.rollout(noise=noise)
+        second = self.rollout(FORK, position(first), noise)
+        fits = self.kept(first, 0) + self.kept(second)
+        names = self.opened(adapters_module)
+
+        def passed():
+            engine, names[:] = self.engine(), []
+            session, = [s for s in engine.scan(days=None) if s.native_id == FORK]
+            engine.close()
+            return names, session.issues
+        with mock.patch.object(engine_module, "HOT_BYTES", 1):  # still being written, so its parse is not kept
+            self.limits(fits - 1)
+            self.assertEqual(passed(), ([first.name], [INHERITED_TOO_LARGE]))
+            self.assertEqual(passed(), ([], [INHERITED_TOO_LARGE]))
+            self.limits(fits)
+            self.assertEqual(passed(), ([first.name], []))
 
 
 if __name__ == "__main__":
