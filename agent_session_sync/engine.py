@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 from .adapters import (Antigravity, BUILTINS, Codex, CommandAdapter, HOST_STARTED, PARSER_VERSION, SessionRef,
                        WORKSPACE_UNKNOWN, choose_title)
-from .blobs import Blob, archive_bytes, blob_dir, read_archive, references_from_file, write_blob
+from .blobs import Blob, UnsupportedArchive, archive_bytes, blob_dir, read_archive, references_from_file, write_blob
 from .io import (SharedArtifact, Streamed, SyncError, atomic_share, atomic_write, digest, file_pieces, file_sha, json_bytes, loads,
                  native_places, normalized_workspace, resolved_workspace, utf8_pieces, zstd_available)
 from .model import MARKER, Session, Event, identity, instant, markdown_parts
@@ -658,6 +658,8 @@ class Engine:
                 session.workspace = session.workspace or parent.workspace
                 if not user_titled:
                     session.title = parent.title  # a title the user set on the continuation stays
+            except UnsupportedArchive:
+                raise  # the history is all there, for a newer release: no shortened copy goes to every harness
             except (SyncError, OSError, ValueError):
                 session.issues.append("parent archive unavailable or invalid; keeping the continuation and its provenance")
         else:

@@ -310,6 +310,28 @@ class OtherVersionTests(FormatWorkspace):
             self.assertEqual(archive.read_bytes(), data)
             self.assertEqual(read_archive(archive), session.to_dict())
 
+    def test_a_continuation_of_an_archive_of_a_newer_version_is_an_error(self):
+        """Not a handoff to every harness with the shortened context as its whole history."""
+        engine = self.engine()
+        session = self.result(OUTPUT)
+        item = engine.handoff(session, "claude")
+        archive = Path(item["archive"])
+        known = archive.read_bytes()
+        archive.write_bytes(known.replace(b'"archive_version": 3', b'"archive_version": 4'))
+        with self.assertRaisesRegex(SyncError, "unsupported archive version: 4"):
+            self.continued(engine, item)
+        continuation = "claude:default:" + item["native_id"]
+        self.assertNotIn(continuation, [result["source_key"] for result in engine.sync(source="claude", days=None)])
+        error, = [error for error in engine.errors if error.startswith(item["target"])]
+        self.assertIn("unsupported archive version: 4; update agent-session-sync", error)
+        archive.write_bytes(known)
+        engine = self.engine()
+        results = [result for result in engine.sync(source="claude", days=None) if result["source_key"] == continuation]
+        self.assertEqual((len(results), engine.errors), (4, []))
+        events = Session.from_dict(read_archive(results[0]["archive"])).events
+        self.assertEqual(events[:len(session.events)], session.events)
+        self.assertEqual(events[-1].text, "Continue.")
+
     def test_a_continuation_is_rebuilt_from_a_version_3_parent(self):
         engine = self.engine()
         session = self.result(OUTPUT)

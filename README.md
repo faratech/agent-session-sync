@@ -387,10 +387,16 @@ An archive with nothing to move or leave out is written exactly as version 1.
 Archives of version 1 and of version 2 (releases 2.2.0 to 2.4.0: `data:image/` strings
 only) still load, and one that exists for a revision is kept as it is. A missing or
 changed blob is an error when an archive is read; the next handoff of the same revision
-writes a missing one again. A release refuses an archive of a version it does not know
-and never overwrites it. `import` accepts every version and resolves blobs beside the
-file given. `export` always writes the version 1 session, which older releases can
+writes a missing one again. `import` accepts every version and resolves blobs beside
+the file given. `export` always writes the version 1 session, which older releases can
 import. The `.md` transcripts are the same in all versions.
+
+A release never overwrites an archive of a version it does not know, and reports an
+error for a conversation that needs one, also for the continuation of an import whose
+earlier history is in it. Releases 2.2.0 to 2.4.0 do not report that last case: if you
+go back to one of them, a continued import whose history is in a version 3 archive is
+handed on with only the shortened context it was imported with and its new turns. The
+archives stay, so new handoffs are complete again after an upgrade.
 
 ### Retention
 

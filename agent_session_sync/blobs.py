@@ -52,6 +52,10 @@ MIN_TEXT_CHARS = 64
 VERSION_HEAD = re.compile(rb'\{\s*"archive_version"\s*:\s*(\d*)')
 
 
+class UnsupportedArchive(SyncError):
+    """An archive of a version this release does not know: intact, but only a newer release can read it."""
+
+
 @dataclass(frozen=True)
 class Blob:
     """Content-addressed bytes: an existing file of the same size is the same blob. Decoded from
@@ -225,7 +229,7 @@ def internalize(document, archive, blobs=None):
         return document
     version = document.pop("archive_version")
     if type(version) is not int or version not in (2, ARCHIVE_VERSION):
-        raise SyncError("unsupported archive version: {!r}".format(version))
+        raise UnsupportedArchive("unsupported archive version: {!r}; update agent-session-sync to read {}".format(version, archive))
     entries = document.pop("blobs", None)
     if not isinstance(entries, list):
         raise SyncError("archive blob list is invalid: {}".format(archive))
