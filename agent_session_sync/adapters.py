@@ -17,7 +17,7 @@ WORKSPACE_UNKNOWN = "workspace unknown; supply workspace_map or capture a hook n
 # Marks a Claude session a host program started and no user has prompted yet.
 HOST_STARTED = "started by a host program without a user prompt"
 # Bump when a built-in parser's output changes so cached parses are refreshed.
-PARSER_VERSION = 4
+PARSER_VERSION = 5
 
 
 @dataclass
@@ -735,7 +735,7 @@ class Antigravity(Adapter):
     format_name = "step transcripts (USER_INPUT / PLANNER_RESPONSE)"
 
     def keeps_workspace(self, path, size):
-        return True  # workspace caches are part of the parse stamp; otherwise the first record wins
+        return True  # the recorded workspace is part of the parse stamp; otherwise the first record wins
 
     def subagents(self):
         """Ids of conversations an agent started: each has a marker file in its parent's directory."""
@@ -752,8 +752,9 @@ class Antigravity(Adapter):
             if path.is_file():
                 yield SessionRef(directory.parent.parent.name, str(path))
 
-    def parse(self, records, ref):
-        session = self.session(ref)
+    def workspaces(self):
+        """The workspace the app records for each conversation, by id. Engine.scan stamps each
+        parse with its own entry, because these files change with every prompt."""
         mapping = {}
         try:
             # The prompt history names each conversation's workspace, including ones the caches dropped.
@@ -784,6 +785,11 @@ class Antigravity(Adapter):
                 mapping.update({sid: cwd for cwd, sid in latest.items() if isinstance(sid, str) and isinstance(cwd, str)})
         except (OSError, ValueError, AttributeError):
             pass
+        return mapping
+
+    def parse(self, records, ref):
+        session = self.session(ref)
+        mapping = self.workspaces()
         explicit = self.options.get("workspace_map", {})
         mapping.update(explicit)
         session.workspace = mapping.get(ref.native_id, "")

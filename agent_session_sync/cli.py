@@ -13,7 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from . import __version__
-from .adapters import Antigravity, SessionRef, get_adapters
+from .adapters import Antigravity, HOST_STARTED, SessionRef, get_adapters
 from .blobs import archive_bytes, blob_dir, compact_archives, internalize, read_archive, write_blob
 from .automation import entry_command, setup, shell_command, settings_path
 from .discovery import discover, load_config, state_dir
@@ -880,7 +880,7 @@ def newest_foreign(engine, project, destination):
     """The project's newest conversation from another harness. It is chosen from the sync summaries,
     so only that one is decoded; a summary that no longer matches falls back to a full scan."""
     def pick(sessions):
-        return next((s for s in sessions if s.endpoint != destination), None)
+        return next((s for s in sessions if s.endpoint != destination and HOST_STARTED not in getattr(s, "issues", ())), None)
     session = pick(engine.scan(project=project, _summary_sources={}))
     if not isinstance(session, SyncSummary):
         return session

@@ -10,7 +10,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .adapters import BUILTINS, CommandAdapter, PARSER_VERSION, SessionRef, WORKSPACE_UNKNOWN, choose_title
+from .adapters import (Antigravity, BUILTINS, CommandAdapter, HOST_STARTED, INHERITED_UNAVAILABLE, PARSER_VERSION, SessionRef,
+                       WORKSPACE_UNKNOWN, choose_title)
 from .blobs import Blob, archive_bytes, blob_dir, internalize, read_archive, write_blob
 from .io import SyncError, atomic_write, digest, json_bytes, loads, native_places, normalized_workspace, resolved_workspace, SharedArtifact, atomic_share, zstd_available
 from .model import MARKER, Session, Event, identity, markdown, instant
@@ -35,6 +36,9 @@ HOT_SECONDS = 120
 # Snapshots of one that large are rate-limited until it has been quiet this long. A long tool
 # call or model turn pauses the writes for minutes, so HOT_SECONDS would end the limit too soon.
 QUIET_SECONDS = 600
+# Raise it when Engine.lineage or the rule for skipping a session in scan changes: skips recorded
+# under another version are ignored.
+LINEAGE_VERSION = 1
 # What all external adapters together may take while a start hook waits for its context.
 INJECTION_ADAPTER_SECONDS = 10
 
@@ -227,6 +231,8 @@ class Engine:
         self.parents = {}
         # Codex import targets and the digests written there (see compressed_original).
         self.written = None
+        # Sources the last scan for a sync found nothing to hand off in: (key, path, stamp).
+        self.skips = []
 
     def close(self):
         self.store.close()
@@ -243,9 +249,11 @@ class Engine:
         """Sessions in scope, newest first. defer=(interval, fresh keys) leaves out large
         sources still being written that sync handled within the interval (see throttled);
         they are listed in self.deferred_sources as (endpoint, workspace, updated).
-        Automatic sync accepts summaries of unchanged sessions. _summary_sources
-        records the path and stamp of full sessions eligible for a summary."""
+        Automatic sync accepts summaries of unchanged sessions, and leaves out those only a host
+        program prompted. _summary_sources records the path and stamp of full sessions eligible
+        for a summary; self.skips collects the sources that held nothing to hand off."""
         result = []
+        self.skips = []
         use_summaries = _summary_sources is not None
         has_legacy_targets = use_summaries and self.store.db.execute("SELECT 1 FROM legacy_targets LIMIT 1").fetchone()
         self.deferred_sources = []
@@ -298,11 +306,13 @@ class Engine:
                 continue
             refs, duplicates = self.unique_refs(refs)
             try:
-                # Parses depend on the parser version and on Antigravity's workspace caches.
-                extra = digest(json_bytes([PARSER_VERSION, adapter.options]))
-                cache_stamp = [p.stat().st_mtime_ns if p.is_file() else None
-                               for p in ((adapter.home / "cache/last_conversations.json", adapter.home / "cache/conversation_metadata.json",
-                                          adapter.home / "history.jsonl") if adapter.installation.harness == "agy" else ())]
+                # A parse depends on the parser version and the options the parser reads. The built-in
+                # ones read only workspace_map: the rest (homes, settings files) differs between a typed
+                # command and the automation, which would each re-read everything the other had parsed.
+                builtin = type(adapter) is BUILTINS.get(adapter.installation.harness)
+                extra = digest(json_bytes([PARSER_VERSION, {"workspace_map": adapter.options.get("workspace_map") or {}}
+                                           if builtin else adapter.options]))
+                workspaces = adapter.workspaces() if isinstance(adapter, Antigravity) else None
             except OSError as exc:
                 self.errors.append("{}: {}".format(endpoint, exc))
                 continue
@@ -316,7 +326,8 @@ class Engine:
                     st = path.stat() if os.path.isfile(ref.path) else None
                     if st and st.st_mtime < since:
                         continue
-                    stamp = [st.st_mtime_ns, st.st_size, extra, cache_stamp] if st else None
+                    stamp = [st.st_mtime_ns, st.st_size, extra,
+                             [] if workspaces is None else [workspaces.get(ref.native_id, "")]] if st else None
                     key = source_key(adapter, ref)
                     considered = self.throttled(key, st, defer[0]) if defer and key not in defer[1] else None
                     if considered:
@@ -324,13 +335,14 @@ class Engine:
                         self.deferred_sources.append((endpoint, considered[1], considered[2]))
                         continue
                     absolute = str(path.absolute())
-                    summarize = (use_summaries and not force and st and not hot(st) and ref.native_id not in duplicates
-                                 and type(adapter) is BUILTINS.get(adapter.installation.harness))
+                    summarize = use_summaries and not force and st and not hot(st) and ref.native_id not in duplicates and builtin
                     if summarize:
                         row = self.store.sync_summary(key, absolute, stamp, endpoint, ref.native_id)
                         if row and (not has_legacy_targets or self.store.legacy_import_target(absolute) is None):
                             if not project_key or normalize(row["workspace"]) == project_key:
                                 result.append(SyncSummary(key, endpoint, absolute, stamp, *row))
+                            continue
+                        if not has_legacy_targets and self.store.sync_skip(key, absolute, [LINEAGE_VERSION, stamp], endpoint, ref.native_id):
                             continue
                     hint = self.store.workspace_hint(key, absolute, stamp) if st and not force else None
                     known = hint
@@ -361,8 +373,11 @@ class Engine:
                         session.workspace = session.workspace or self.store.workspace(endpoint, ref.native_id)
                     if session.workspace:
                         session.issues = [issue for issue in session.issues if issue != WORKSPACE_UNKNOWN]
-                    if not cached and hot(st) and session.events:
-                        # Stale within seconds: keep only the workspace hint, not the full document.
+                    incomplete = INHERITED_UNAVAILABLE in session.issues
+                    if not cached and (hot(st) and session.events or incomplete):
+                        # Stale within seconds, or as soon as the missing ancestor of the thread is
+                        # back (this file will not change then): keep only the workspace hint, not
+                        # the full document.
                         self.store.remember_workspace(session, stamp)
                         self.store.db.commit()
                     elif not cached:
@@ -378,7 +393,13 @@ class Engine:
                     if session and session.workspace and session.workspace != raw_session.workspace:
                         self.store.remember_workspace(session, stamp)
                         self.store.db.commit()
-                    if session is None or not session.events:
+                    if session is None or not session.events or use_summaries and HOST_STARTED in session.issues:
+                        # A context's lineage also depends on the ledger and on its context file.
+                        if (summarize and not has_legacy_targets and not incomplete and not raw_session.provenance.get("context")
+                                and raw_session.key == key and raw_session.source_path == absolute):
+                            self.skips.append((key, absolute, [LINEAGE_VERSION, stamp]))
+                        if defer and large(st):
+                            self.considered(key)  # while it grows, reading it again costs as much as before
                         continue
                     if project_key and normalize(session.workspace) != project_key:
                         continue
@@ -390,7 +411,7 @@ class Engine:
                     result.append(session)
                     # These sessions can be reconstructed from the parse cache without
                     # consulting a workspace guess, a binding, or a parent archive.
-                    if (summarize and has_workspace and session is raw_session and session.key == key
+                    if (summarize and has_workspace and not incomplete and session is raw_session and session.key == key
                             and session.source_path == absolute and session.provenance.keys() <= {"user_title"}):
                         _summary_sources[id(session)] = (absolute, json.dumps(stamp))
                 except (SyncError, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
@@ -919,14 +940,11 @@ class Engine:
         except (TypeError, ValueError, IndexError):
             return None
 
-    def considered(self, session, stat):
-        """Remember that sync handled this large session (see throttled)."""
-        try:
-            updated = instant(session.updated).timestamp() if session.updated else 0
-        except (SyncError, ValueError, OverflowError):
-            updated = 0
+    def considered(self, key, workspace="", updated=0):
+        """Remember that sync handled this large session (see throttled). Without a workspace it
+        does not count as any workspace's newest conversation."""
         self.store.db.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)",
-                              ("considered:" + session.key, json.dumps([time.time(), session.workspace, updated])))
+                              ("considered:" + key, json.dumps([time.time(), workspace, updated])))
         self.store.db.commit()
 
     def revision_of(self, session):
@@ -1061,9 +1079,11 @@ class Engine:
                     failed = True
             if large_stat is not None and not failed and not destination:
                 # Handled for every destination: not again (except by its own hook) until the interval passes.
-                self.considered(session, large_stat)
+                self.considered(session.key, session.workspace, updated)
         if summaries:
             self.store.save_sync_summaries(summaries)
+        if self.skips:
+            self.store.save_sync_skips(self.skips)
         return results
 
     def incoming(self, destination, project, exclude_session=None, budget=None):
@@ -1080,7 +1100,7 @@ class Engine:
         finally:
             for adapter in external:
                 adapter.deadline = None
-        sessions = [s for s in scanned if not (s.native_id == exclude_session and
+        sessions = [s for s in scanned if HOST_STARTED not in s.issues and not (s.native_id == exclude_session and
                     s.endpoint == destination) and (s.endpoint == destination or self.allowed(s, destination))]
         if sessions and sessions[0].endpoint == destination:
             return None

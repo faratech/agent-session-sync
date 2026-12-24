@@ -274,6 +274,13 @@ class Store:
             CREATE TABLE IF NOT EXISTS sync_summaries (
                 key TEXT PRIMARY KEY, source_path TEXT NOT NULL, stat TEXT NOT NULL,
                 workspace TEXT NOT NULL, updated TEXT NOT NULL, revision TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS sync_skips (key TEXT PRIMARY KEY, source_path TEXT NOT NULL, stat TEXT NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS invalidate_sync_skip_on_insert AFTER INSERT ON sessions
+                BEGIN DELETE FROM sync_skips WHERE key=NEW.key; END;
+            CREATE TRIGGER IF NOT EXISTS invalidate_sync_skip_on_update AFTER UPDATE ON sessions
+                BEGIN DELETE FROM sync_skips WHERE key=OLD.key; END;
+            CREATE TRIGGER IF NOT EXISTS invalidate_sync_skip_on_delete AFTER DELETE ON sessions
+                BEGIN DELETE FROM sync_skips WHERE key=OLD.key; END;
             CREATE TRIGGER IF NOT EXISTS invalidate_sync_summary_on_insert AFTER INSERT ON sessions
                 BEGIN DELETE FROM sync_summaries WHERE key=NEW.key; END;
             CREATE TRIGGER IF NOT EXISTS invalidate_sync_summary_on_update AFTER UPDATE ON sessions
@@ -371,6 +378,18 @@ class Store:
     def save_sync_summaries(self, rows):
         with self.db:
             self.db.executemany("INSERT OR REPLACE INTO sync_summaries VALUES (?, ?, ?, ?, ?, ?)", rows)
+
+    def sync_skip(self, key, path, stat, endpoint, native_id):
+        """Whether automatic sync found nothing to hand off in exactly this file (see Engine.scan)."""
+        return self.db.execute("""
+            SELECT 1 FROM sync_skips WHERE key=? AND source_path=? AND stat=?
+            AND NOT EXISTS (SELECT 1 FROM metadata WHERE key=?)
+            """, (key, path, json.dumps(stat), "binding:{}:{}".format(endpoint, native_id))).fetchone() is not None
+
+    def save_sync_skips(self, rows):
+        with self.db:
+            self.db.executemany("INSERT OR REPLACE INTO sync_skips VALUES (?, ?, ?)",
+                                [(key, path, json.dumps(stat)) for key, path, stat in rows])
 
     def forget_sync_summary(self, key):
         with self.db:
