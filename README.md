@@ -167,10 +167,11 @@ historical text blocks, avoiding mismatched tool-call protocols. Large tool
 blocks and oversized turns can be shortened in context. Attachments remain
 references; binary assets are not copied. Hidden reasoning, injected workspace
 instructions, and harness-generated turns (task notifications, goal
-continuations, tool-task output) are excluded. Prompts typed while an agent is
-working and slash-command arguments such as `/goal <objective>` are kept, and
-Claude conversations are followed across `/compact` boundaries and parallel tool
-calls. No model-generated summary is required.
+continuations, tool-task output, API errors, interruption markers) are excluded.
+Prompts typed while an agent is working, skill and custom command names, and
+slash-command arguments such as `/goal <objective>` are kept, and Claude
+conversations are followed across `/compact` boundaries and parallel tool calls.
+No model-generated summary is required.
 
 Bounded context prioritizes the latest user request and assistant conclusion over
 older tool output. The complete handoff note is kept in the manifest and survives
