@@ -119,6 +119,38 @@ class ClaudeRecords(RecordCase):
                     ("user", "Fix the slow test."), ("tool_call", ""), ("tool_result", "partial"),
                     ("user", "What does " + marker + " mean?")])
 
+    def test_skills_and_custom_commands_are_read_as_typed(self):
+        # Issue #161: they are recorded with the message first and start a turn even without arguments.
+        def skill(args):
+            return "<command-message>fix-it</command-message>\n<command-name>/fix-it</command-name>" + args
+        for args, typed in (("\n<command-args>the login bug</command-args>", "/fix-it the login bug"),
+                            ("\n<command-args></command-args>", "/fix-it"), ("", "/fix-it")):
+            with self.subTest(args=args):
+                session = self.claude(
+                    ("user", "<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>"),
+                    ("user", skill(args)), ("assistant", "Fixed."))
+                self.assertEqual(self.events(session), [("user", typed), ("assistant", "Fixed.")])
+                self.assertEqual(session.title, typed)
+        # Markup without a name is kept as it is rather than dropped.
+        unnamed = "<command-message>fix-it</command-message>"
+        self.assertEqual(self.events(self.claude(("user", unnamed))), [("user", unnamed)])
+
+    def test_shell_mode_records_are_tool_steps(self):
+        # Issue #162: "!" commands and their output are not something the user said.
+        shell = (("user", "<bash-input>git status</bash-input>"),
+                 ("user", "<bash-stdout>clean</bash-stdout><bash-stderr>warning: old</bash-stderr>"))
+        session = self.claude(*shell, ("assistant", "Nothing to commit."))
+        self.assertEqual([(e.kind, e.text, e.name) for e in session.events], [
+            ("tool_call", "", "Bash"), ("tool_result", "clean\nwarning: old", "Bash"), ("assistant", "Nothing to commit.", "")])
+        self.assertEqual(session.events[0].data, {"arguments": {"command": "git status"}})
+        # A command that printed nothing still has its result.
+        silent = self.claude(shell[0], ("user", "<bash-stdout></bash-stdout><bash-stderr></bash-stderr>"))
+        self.assertEqual([(e.kind, e.data) for e in silent.events][1:], [("tool_result", {"output": ""})])
+        # The last typed request keeps its place in a bounded context.
+        session = self.claude(("user", "Fix the slow test."), *self.tool_steps(20), *shell)
+        self.assertEqual([e.text for e in session.events if e.kind == "user"], ["Fix the slow test."])
+        self.assertIn("user: Fix the slow test.", self.context(session))
+
 
 if __name__ == "__main__":
     unittest.main()

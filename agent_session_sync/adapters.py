@@ -39,11 +39,16 @@ def text(value):
 
 
 def slash_command(value):
-    """'/name args' for a recorded slash command whose arguments are the user's own words."""
+    """'/name args' for a recorded slash command whose arguments are the user's own words.
+
+    Claude records a skill or custom command message-first. It starts a turn, so without
+    arguments its name is the request; a built-in (name first, like /clear) gives "" then.
+    """
     args = re.search(r"<command-args>(.*?)</command-args>", value, re.S)
     name = re.search(r"<command-name>(.*?)</command-name>", value, re.S)
-    if args and args.group(1).strip() and name:
-        return name.group(1).strip() + " " + args.group(1).strip()
+    words = args.group(1).strip() if args else ""
+    if name and (words or value.startswith("<command-message>")):
+        return (name.group(1).strip() + " " + words).strip()
     return ""
 
 
@@ -359,10 +364,20 @@ class Claude(Adapter):
             # Coalesce adjacent text without moving it across tools or attachments.
             pending = []
             def flush_text():
-                value = text(pending)
-                if record["type"] == "user" and value.startswith("<command-name>"):
+                value, user = text(pending), record["type"] == "user"
+                if user and value.startswith(("<command-name>", "<command-message>")):
                     value = slash_command(value) or value
-                if value and not (record["type"] == "user" and (value in INTERRUPTED or value.startswith(
+                # A "!" shell command and its output are a tool step: as user turns they would
+                # pass for the latest request.
+                shell = re.fullmatch(r"<bash-input>(.*)</bash-input>", value, re.S) if user else None
+                if shell:
+                    self.add(session, record, "tool_call", name="Bash", data={"arguments": {"command": shell.group(1)}})
+                    value = ""
+                elif user and value.startswith(("<bash-stdout>", "<bash-stderr>")):
+                    output = "\n".join(part for part in re.split(r"</?bash-(?:stdout|stderr)>", value) if part)
+                    self.add(session, record, "tool_result", output, name="Bash", data={"output": output})
+                    value = ""
+                if value and not (user and (value in INTERRUPTED or value.startswith(
                         ("<command-name>", "<local-command", "<system-reminder>", "<task-notification>")))):
                     self.add(session, record, record["type"], value)
                     if record.get("isCompactSummary"):

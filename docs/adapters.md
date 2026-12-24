@@ -100,7 +100,10 @@ regression test in `tests/test_issue_regressions.py` or `tests/test_parser_recor
   `commandMode == "prompt"` as SDK hosts write them, or `Goal set:`
   auto-continuations), whose prompt is a string or a list of text and image
   blocks; `<command-args>` of slash commands, including
-  `system`/`local_command` records, are user text; `origin.kind ==
+  `system`/`local_command` records, are user text, and a skill or custom command
+  (recorded with `<command-message>` first) is kept by name without them;
+  `<bash-input>`, `<bash-stdout>` and `<bash-stderr>` records of the `!` shell
+  mode are a tool call and its result; `origin.kind ==
   "task-notification"` turns, `isApiErrorMessage` records and the `[Request
   interrupted by user]` markers are skipped; `custom-title`, then `ai-title`, names
   the session.
