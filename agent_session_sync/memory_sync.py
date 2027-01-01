@@ -211,11 +211,20 @@ def strip_frontmatter(text):
 from agent_session_sync.legacy import munge_cwd  # noqa: E402  (shared Claude naming)
 
 
+def home_project():
+    """The project directory of a Claude started in the home directory.
+
+    Claude names it after the working directory, in which POSIX has resolved symlinks. On Windows
+    resolving would replace a mapped drive letter, which Claude keeps."""
+    home = os.path.expanduser("~")
+    return munge_cwd(home if os.name == "nt" else os.path.realpath(home))
+
+
 def memory_dirs():
     """Every <project>/memory directory, home project first (global context)."""
     if not os.path.isdir(CLAUDE_PROJECTS):
         return []
-    home = munge_cwd(os.path.expanduser("~"))
+    home = home_project()
     found = []
     for proj in sorted(os.listdir(CLAUDE_PROJECTS)):
         d = os.path.join(CLAUDE_PROJECTS, proj, "memory")
@@ -228,7 +237,7 @@ def memory_dirs():
 # ---------------------------------------------------------------------------
 
 def codex_to_claude(state, args):
-    project = args.project or munge_cwd(os.path.expanduser("~"))
+    project = args.project or home_project()
     if project in ("", ".", "..") or "/" in project or "\\" in project:
         raise SyncError("--project must name one Claude project directory")
     memdir = os.path.join(CLAUDE_PROJECTS, project, "memory")

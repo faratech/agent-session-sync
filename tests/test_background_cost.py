@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -14,9 +15,11 @@ from unittest import mock
 
 from test_review_round import CliWorkspace
 from test_sync import IDS, Workspace
-from agent_session_sync import cli, discovery
+from agent_session_sync import cli, discovery, prune
 from agent_session_sync import engine as engine_module
-from agent_session_sync.model import Session
+from agent_session_sync import store as store_module
+from agent_session_sync.io import normalized_workspace
+from agent_session_sync.model import Session, instant
 from agent_session_sync.store import Store
 
 
@@ -102,6 +105,300 @@ class IndexOpen(Workspace):
         self.assertEqual(store.db.execute("PRAGMA user_version").fetchone()[0], 3)
         store.close()
         self.assertEqual(index.read_bytes(), before)  # the header counts every write transaction
+
+
+class PointersAreReadOncePerSync(Workspace):
+    """#183: one sync reads an inbox pointer and resolves a workspace once, with the same outcome."""
+
+    def setUp(self):
+        super().setUp()
+        self.live = self.engine()
+        self.live.sync(days=None)
+        self.assertEqual(self.live.sync(days=None), [])
+        self.pointers = {name: self.live.inbox_path(name, str(self.project)) for name in self.adapters}
+
+    def checked_sync(self):
+        """A sync in which every Engine.complete is also asked with nothing remembered."""
+        engine, original, answers = self.live, self.live.complete, []
+
+        def complete(item):
+            remembered, held = original(item), (engine.spellings, engine.pointers)
+            self.assertIsNotNone(engine.pointers)
+            engine.spellings = engine.pointers = None
+            try:
+                self.assertEqual(remembered, original(item), item and item["destination"])
+            finally:
+                engine.spellings, engine.pointers = held
+            answers.append(remembered)
+            return remembered
+        with mock.patch.object(engine, "complete", complete):
+            results = engine.sync(days=None)
+        self.assertEqual(engine.errors, [])
+        return results, answers
+
+    def test_an_idle_sync_reads_each_pointer_and_resolves_each_workspace_once(self):
+        read, resolved, read_text = [], [], Path.read_text
+
+        def reading(path, *args, **kwargs):
+            read.extend([str(path)] if path.name == "latest.json" else [])
+            return read_text(path, *args, **kwargs)
+
+        def resolving(value):
+            resolved.append(value)
+            return normalized_workspace(value)
+        self.live.config["routes"] = [{"from": source, "to": target, "project": str(self.project)}
+                                      for source in self.adapters for target in self.adapters]
+        with mock.patch.object(Path, "read_text", reading), mock.patch.object(engine_module, "normalized_workspace", resolving):
+            self.assertEqual(self.live.sync(days=None), [])
+        self.assertEqual(sorted(read), sorted(map(str, self.pointers.values())))
+        self.assertEqual(len(resolved), len(set(resolved)), resolved)
+
+    def test_a_missing_damaged_or_old_pointer_is_written_again_as_before(self):
+        good = json.loads(self.pointers["codex"].read_text(encoding="utf-8"))
+        cases = {"missing": None, "damaged": b"{", "not an object": b"[]", "no date": b"{}", "date of another type": b'{"updated": 5}',
+                 "invalid date": b'{"updated": "yesterday"}', "old": json.dumps(dict(good, updated="2020-01-01T00:00:00Z")).encode("utf-8"),
+                 "context gone": json.dumps(dict(good, context=str(self.base / "gone" / "context.md"))).encode("utf-8")}
+        for name, content in cases.items():
+            for destination in ("codex", "muse"):
+                with self.subTest(name, destination=destination):
+                    self.pointers[destination].unlink()
+                    if content is not None:
+                        self.pointers[destination].write_bytes(content.replace(good["id"].encode("ascii"), self.newest(destination)["id"].encode("ascii")))
+                    results, answers = self.checked_sync()
+                    # The newest conversation's handoff writes the pointer, which then serves the older ones.
+                    self.assertEqual([item["destination"] for item in results], [destination])
+                    self.assertEqual(answers.count(False), 1)
+                    self.assertEqual(self.live.sync(days=None), [])
+
+    def newest(self, destination):
+        return max((json.loads(row[0]) for row in self.live.store.db.execute("SELECT document FROM transfers WHERE destination=?", (destination,))),
+                   key=lambda item: instant(item["updated"]))
+
+    def test_a_handoff_in_the_same_sync_is_seen(self):
+        self.append(self.paths["codex"], {"timestamp": "2026-10-16T12:00:00Z", "type": "response_item", "payload": {
+            "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "New result."}]}})
+        results, _ = self.checked_sync()
+        self.assertEqual({item["destination"] for item in results}, set(self.adapters) - {"codex"})
+        self.assertEqual(self.checked_sync()[0], [])
+
+    def test_a_moved_state_directory_renews_the_pointers(self):
+        self.live.close()
+        moved = self.base / "moved state"
+        self.state.rename(moved)
+        self.state = moved
+        self.live = self.engine()
+        self.assertTrue(self.checked_sync()[0])
+        self.assertEqual(self.checked_sync()[0], [])
+
+    def test_nothing_is_remembered_between_syncs(self):
+        item, pointer = self.newest("muse"), self.pointers["muse"]
+        self.assertTrue(self.live.complete(item))
+        content = pointer.read_bytes()
+        pointer.unlink()  # another process
+        self.assertFalse(self.live.complete(item))
+        pointer.write_bytes(content)
+        self.assertTrue(self.live.complete(item))
+        with mock.patch.object(self.live, "scan", side_effect=sqlite3.OperationalError("disk I/O error")), self.assertRaises(sqlite3.Error):
+            self.live.sync(days=None)
+        pointer.unlink()
+        self.assertFalse(self.live.complete(item), "a sync that failed leaves nothing behind either")
+
+
+class IdleScan(Workspace):
+    """What a sync asks of the index and the disk about sources that did not change."""
+
+    def rollout(self, name, sid):
+        """Another Codex rollout holding the fixture's conversation as session sid."""
+        path = self.paths["codex"].with_name(name)
+        path.write_text(self.paths["codex"].read_text(encoding="utf-8").replace(IDS["codex"], sid), encoding="utf-8")
+        return path
+
+    def settled(self):
+        engine = self.engine()
+        engine.sync(days=None)
+        self.assertEqual(engine.sync(days=None), [])
+        return engine
+
+    def test_queries_and_stats_do_not_add_up_with_the_sources(self):
+        engine, counts = self.settled(), []
+        for round_ in range(2):
+            statements, checked, stat = [], [], os.stat
+
+            def counting(path, *args, **kwargs):
+                checked.append(str(path))
+                return stat(path, *args, **kwargs)
+            engine.store.db.set_trace_callback(statements.append)
+            with mock.patch.object(engine_module.os, "stat", counting):
+                found = engine.scan(days=None, _summary_sources={})
+            engine.store.db.set_trace_callback(None)
+            self.assertEqual(engine.errors, [])
+            counts.append((len(found), len(statements)))
+            sources = [str(path) for path in self.base.glob("codex/sessions/**/*.jsonl")]
+            self.assertEqual([checked.count(path) for path in sources], [1] * len(sources))
+            for digit in "abcd":
+                sid = digit + IDS["codex"][1:]
+                self.rollout("rollout-2026-10-15T11-00-00-" + sid + ".jsonl", sid)
+            engine.sync(days=None)
+            engine.sync(days=None)
+        self.assertGreater(counts[1][0], counts[0][0])
+        self.assertEqual(counts[1][1], counts[0][1])
+
+    def test_conversations_that_are_gone_cost_a_sync_nothing(self):
+        """Prune keeps the rows of a conversation deleted with its directory: it may be on an unmounted disk."""
+        muse, sids = self.paths["muse"], [digit + IDS["muse"][1:] for digit in "abcdef"]
+        for sid in sids:
+            path = muse.parent.parent / sid / muse.name
+            path.parent.mkdir()
+            path.write_text(muse.read_text(encoding="utf-8").replace(IDS["muse"], sid), encoding="utf-8")
+        engine = self.engine(config={"routes": []})  # nothing is handed off: each row is one the scan asked for
+        read, listed = [], sorted(path.name for path in muse.parent.parent.iterdir())
+
+        def scanned():
+            engine.sync(days=None)
+            engine.store.db.commit()
+            del read[:]
+            engine.store.db.row_factory = lambda cursor, row: read.append(row) or sqlite3.Row(cursor, row)
+            try:
+                engine.scan(days=None, _summary_sources={})
+            finally:
+                engine.store.db.row_factory = sqlite3.Row
+            self.assertEqual(engine.errors, [])
+            return [sid for sid in listed if any(sid in str(value) for row in read for value in row)]
+        self.assertEqual(scanned(), listed)
+        with engine.store.db:
+            engine.store.db.executemany("INSERT INTO metadata VALUES (?, 'transfer')", [("binding:muse:" + sid,) for sid in sids[:2]])
+            engine.store.db.executemany("INSERT INTO sync_skips VALUES (?, 'gone', '[]')", [("muse:default:" + sid,) for sid in sids[2:4]])
+        for sid in sids:
+            shutil.rmtree(str(muse.parent.parent / sid))
+        self.assertEqual(prune.forget_missing(engine.store), 0)
+        self.assertEqual(engine.store.db.execute("SELECT count(*) FROM sync_summaries WHERE key LIKE 'muse:%'").fetchone()[0], len(listed))
+        self.assertEqual(scanned(), [IDS["muse"]])
+
+    def test_records_are_found_for_every_source_however_many_are_listed(self):
+        """SQLite limits the values of one statement, and refuses a name that is not valid Unicode."""
+        store = Store(self.state)
+        self.addCleanup(store.close)
+        sources = {"muse:default:" + str(n): "binding:muse:" + str(n) for n in range(2 * store_module.KEYS_PER_QUERY + 1)}
+        sources["muse:default:\udcff"] = "binding:muse:\udcff"
+        keys = list(sources)[:-1]
+        store.save_sync_summaries([(key, "path " + key, "[1]", "workspace", "updated", "revision") for key in keys[::2] + ["muse:default:gone"]])
+        store.save_sync_skips([(key, "path " + key, [1]) for key in keys[1::2] + ["muse:default:gone"]])
+        with store.db:
+            store.db.executemany("INSERT INTO metadata VALUES (?, 'transfer')", [(sources[key],) for key in keys[::3]] + [("binding:muse:gone",)])
+        summaries, skips, bindings = store.sync_records(sources)
+        self.assertEqual(summaries, {key: ("path " + key, "[1]", "workspace", "updated", "revision") for key in keys[::2]})
+        self.assertEqual(skips, {key: ("path " + key, "[1]") for key in keys[1::2]})
+        self.assertEqual(bindings, {sources[key] for key in keys[::3]})
+        self.assertEqual(store.sync_records({}), ({}, {}, set()))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "a file name that is not valid Unicode")
+    def test_a_name_that_is_not_unicode_leaves_the_other_sources_alone(self):
+        muse = self.paths["muse"]
+        odd = muse.parent.parent / os.fsdecode(b"\xff")
+        odd.mkdir()
+        (odd / muse.name).write_bytes(muse.read_bytes())
+        engine, adapter = self.engine(), self.adapters["muse"]
+        self.assertTrue(engine.sync(days=None))
+        self.assertEqual(len(engine.errors), 1, engine.errors)
+        with mock.patch.object(adapter, "read", wraps=adapter.read) as read:
+            self.assertEqual(engine.sync(days=None), [])
+        self.assertNotIn(str(muse), [call[0][0].path for call in read.call_args_list])
+
+    def test_a_rollout_that_names_another_session_still_drops_its_summary(self):
+        """Its parse replaces the one of that session, whose summary would no longer match the index."""
+        renamed = self.rollout("rollout-2026-10-15T09-00-00-9" + IDS["codex"][1:] + ".jsonl", IDS["codex"])
+        engine, adapter = self.settled(), self.adapters["codex"]
+        for _ in range(2):
+            with mock.patch.object(adapter, "read", wraps=adapter.read) as read:
+                self.assertEqual(engine.sync(days=None), [])
+            self.assertEqual([call[0][0].path for call in read.call_args_list], [str(renamed), str(self.paths["codex"])])
+
+
+    def test_a_complete_route_costs_one_query_and_one_decoded_transfer(self):
+        engine, statements, decoded = self.settled(), [], []
+
+        def loads(value):
+            decoded.append(value)
+            return original(value)
+        original = store_module.loads
+        engine.store.db.set_trace_callback(statements.append)
+        with mock.patch.object(store_module, "loads", loads), mock.patch.object(engine, "complete", wraps=engine.complete) as complete:
+            self.assertEqual(engine.sync(days=None), [])
+        routes = complete.call_count
+        self.assertGreater(routes, len(self.adapters))
+        self.assertEqual(len([sql for sql in statements if "FROM transfers WHERE id" in " ".join(sql.split())]), routes)
+        self.assertEqual(len([sql for sql in statements if "ORDER BY rowid" in sql]), 0)
+        self.assertEqual(len(decoded), routes)
+
+    def test_a_continued_conversation_is_dated_once(self):
+        engine = self.engine()
+        engine.sync(days=None)
+        target = next(self.base.glob("claude/projects/*/*[!2].jsonl"))
+        last = json.loads(target.read_text(encoding="utf-8").splitlines()[-1])
+        self.append(target, {"type": "user", "uuid": "continued", "parentUuid": last["uuid"], "cwd": str(self.project),
+                             "timestamp": "2026-10-17T11:00:00Z", "message": {"role": "user", "content": "Now add regression tests."}})
+        self.assertTrue(engine.sync(days=None))
+        dated, updated = [], Session.updated
+
+        def dating(session):
+            dated.append(session.key)
+            return updated.fget(session)
+        with mock.patch.object(Session, "updated", property(dating)):
+            self.assertEqual(engine.sync(days=None), [])
+        self.assertEqual(len(dated), 1, dated)
+
+
+class DeletedMeanwhile(Workspace):
+    def test_a_transcript_deleted_after_it_was_listed_is_left_out(self):
+        """#236: prune deletes Codex copies while other syncs run, and each app its old transcripts."""
+        engine, codex, claude = self.engine(), self.adapters["codex"], self.adapters["claude"]
+        listed, read = codex.discover, claude.read
+
+        def discover(*args):
+            refs = list(listed(*args))
+            self.paths["codex"].unlink()
+            return refs
+
+        def reading(ref):
+            self.paths["claude"].unlink()
+            return read(ref)
+        with mock.patch.object(codex, "discover", discover), mock.patch.object(claude, "read", reading):
+            found = {session.harness for session in engine.scan(days=None)}
+        self.assertEqual((found & {"codex", "claude"}, engine.errors), (set(), []))
+        self.assertIn("agy", found)
+
+    def test_a_transcript_that_is_there_but_cannot_be_read_is_an_error(self):
+        engine, codex = self.engine(), self.adapters["codex"]
+        with mock.patch.object(codex, "read", side_effect=FileNotFoundError(2, "No such file or directory", "a part of it")):
+            engine.scan(days=None)
+        self.assertEqual(len(engine.errors), 1)
+        self.assertIn("a part of it", engine.errors[0])
+
+
+class CompressedTwin(Workspace):
+    def test_the_document_is_loaded_only_when_path_stamp_and_size_match(self):
+        """#184"""
+        store = Store(self.state)
+        self.addCleanup(store.close)
+        session = self.read("codex")
+        plain, inputs = self.paths["codex"], ["parser inputs", []]
+        store.remember(session, [1000, 5000] + inputs)
+        compressed = plain.with_name(plain.name + ".zst")
+        statements = []
+        store.db.set_trace_callback(statements.append)
+
+        def twin(path=compressed, size=5000, stamp=(1000, 700)):
+            # The magic number and a frame header that declares the content size in four bytes.
+            Path(path).write_bytes(b"\x28\xb5\x2f\xfd\xa0" + size.to_bytes(4, "little"))
+            del statements[:]
+            return store.compressed_twin(session.key, str(path), list(stamp) + inputs)
+        for case in ({"path": plain.with_name("another.jsonl.zst")}, {"stamp": (1001, 700)}, {"size": 5001}):
+            with self.subTest(case):
+                self.assertIsNone(twin(**case))
+                self.assertTrue(statements)
+                self.assertEqual([sql for sql in statements if "document" in sql], [])
+        self.assertEqual(twin()["events"], json.loads(json.dumps(session.to_dict()))["events"])
+        self.assertIsNotNone(store.cached(session.key, str(compressed), [1000, 700] + inputs), "the parse moved to the compressed file")
 
 
 class Imports(unittest.TestCase):

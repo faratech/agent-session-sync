@@ -13,10 +13,13 @@ import unittest
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from test_review_round2 import compress
 from test_sync import Workspace, IDS
+from agent_session_sync import cli, codex_app
 from agent_session_sync.automation import edit_hooks
 from agent_session_sync.io import json_bytes
 
@@ -194,6 +197,32 @@ class NativeResumeSmoke(Workspace):
 
     def test_codex_native_resume_with_local_mock(self):
         self.run_native("codex")
+
+    @unittest.skipUnless(shutil.which("codex"), "Codex CLI is not installed")
+    def test_codex_lists_imports_and_deletes_them(self):
+        home, codex = self.adapters["codex"].home, os.path.realpath(shutil.which("codex"))
+        self.adapters["codex"].installation.executable = codex
+        with mock.patch.dict(os.environ, HOME=str(self.base), HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9",
+                             ALL_PROXY="http://127.0.0.1:9"):
+            with codex_app.AppServer(codex, home) as server:
+                server.call("thread/list", {"limit": 5})  # makes the database, before there is an import
+            engine, servers = self.engine(), {}
+            items = [engine.handoff(self.read(name), "codex") for name in ("muse", "claude")]
+            ids = [item["native_id"] for item in items]
+            self.assertFalse(codex_app.listed_threads(home).intersection(ids))
+            self.assertTrue(codex_app.list_imports(engine.directory, self.adapters, {}, engine.codex_imports, False))
+            self.assertLessEqual(set(ids), codex_app.listed_threads(home))
+            compress(items[1]["target"])
+            delete = cli.codex_delete(self.adapters, servers)
+            try:
+                for item in items:
+                    self.assertTrue(delete("codex", item["native_id"], Path(item["target"])))
+                self.assertNotIn(None, servers.values())  # through the app server, not `codex delete`
+            finally:
+                for server in servers.values():
+                    server.close()
+            self.assertFalse(codex_app.listed_threads(home).intersection(ids))
+            self.assertFalse([path for path in home.glob("sessions/**/*") if any(i in path.name for i in ids)])
 
     def test_claude_native_resume_with_local_mock(self):
         self.run_native("claude")

@@ -12,13 +12,14 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
-from . import __version__
-from .adapters import SessionRef, get_adapters
+from . import __version__, cleanup, codex_app, releases
+from .adapters import Antigravity, HOST_STARTED, SessionRef, get_adapters
 from .blobs import archive_bytes, blob_dir, compact_archives, internalize, read_archive, write_blob
 from .automation import entry_command, setup, shell_command, settings_path
 from .discovery import discover, load_config, state_dir
 from .engine import Engine, SyncSummary
-from .io import SyncError, atomic_write, json_bytes, loads, normalized_workspace, read_zstd, write_output, digest, resolved_workspace
+from .io import (SyncError, atomic_write, json_bytes, loads, normalized_workspace, write_output, digest, resolved_workspace,
+                 zstd_available, zstd_first_line)
 from .model import Session, markdown, imported_snapshot
 from .prune import DEFAULT_RETENTION_DAYS, delete_codex_copies, due as prune_due, mark_pruned, native_from, prune, retention_from
 from .render import DEFAULT_BUDGET, HOOK_OUTPUT_LIMITS, fits_hook_output, hook_output_limit, injection_output  # noqa: F401
@@ -97,9 +98,13 @@ def parser():
                          help="retention window for archive snapshots and handoff folders (default: retention_days in the "
                               "config, else 3); superseded imports nobody resumed go after an hour (see prune_native_copies)")
     command.add_argument("--compact-store", action="store_true",
-                         help="also move inline images out of older archives and compress the index (one-time conversion)")
-    command = subs.add_parser("update", parents=[common], help="update this install and refresh its automation")
-    command.add_argument("--ref", default="main")
+                         help="also convert older archives to the current, smaller format and compress the index (one-time conversion)")
+    subs.add_parser("clean-imports", parents=[common],
+                    help="remove unused imports of conversations that sync leaves out now (see --dry-run)")
+    command = subs.add_parser("update", parents=[common], help="update this install to the newest release and refresh its automation")
+    command.add_argument("--ref", default=None, help="tag of the release to install instead; with --unsigned, any branch, tag or commit")
+    command.add_argument("--unsigned", action="store_true", help="install a --ref that is not a signed release, such as main, the development version")
+    command.add_argument("--check", action="store_true", help="only say whether a newer release exists")
     command.add_argument("--memories", action="store_true", help=argparse.SUPPRESS)
     command = subs.add_parser("hook", parents=[common], help="internal lifecycle handler")
     command.add_argument("--harness", required=True)
@@ -111,7 +116,8 @@ def parser():
 
 def legacy_arguments(argv):
     aliases = {"--install": "install", "--uninstall": "uninstall", "--update": "update"}
-    commands = {"doctor", "discover", "list", "show", "export", "import", "handoff", "open", "sync", "prune", "install", "uninstall", "update", "hook"}
+    commands = {"doctor", "discover", "list", "show", "export", "import", "handoff", "open", "sync", "prune", "clean-imports",
+                "install", "uninstall", "update", "hook"}
     value_options = {"--config", "--state-dir", "--days", "--session", "--project", "--from", "--to", "--budget", "--ref", "--keep-days"}
     index = 0
     while index < len(argv):
@@ -220,6 +226,8 @@ def hook_target(adapters, args, payload):
     if not workspace:
         return None
     sid = payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId") or ""
+    if isinstance(adapter, Antigravity) and sid in adapter.subagents():
+        return None  # a subagent's conversation is part of its parent's (see Antigravity.discover)
     # Stored workspaces keep their spelling (launch cwd, Claude project names); only comparisons normcase.
     return adapter, resolved_workspace(workspace), sid, transcript
 
@@ -374,17 +382,25 @@ def hook(engine, args, target=None):
     return output
 
 
-def codex_delete(adapters):
+REFERENCES_SECONDS = 15
+
+
+def codex_delete(adapters, servers=None):
     """A prune deleter that removes a superseded Codex import with `codex delete`, which also
     drops it from Codex's own thread index. It needs no credentials or network.
 
     `codex delete` acts on a thread id across the whole Codex home, so it runs only when the
     file prune checked is the only rollout of that id (none resumed elsewhere or archived)
     and Codex's index shows no turn or archive beyond the import's own.
-    """
-    references = {}  # per Codex home, read once per prune
 
-    def delete(destination, native_id, path, check=False, gone=()):
+    servers: a dict to delete through one app server per home instead, for many threads (see
+    codex_app.delete_thread); each `codex delete` starts Codex anew.
+    """
+    # Per Codex home, (when it was read, the state of the folders new rollouts go to, thread ids): a
+    # fork can be made meanwhile.
+    references = {}
+
+    def delete(destination, native_id, path, check=False, gone=(), still=lambda: True):
         adapter = adapters.get(destination)
         if adapter is None or adapter.installation.harness != "codex" or not adapter.installation.executable:
             return False
@@ -402,17 +418,24 @@ def codex_delete(adapters):
         # Exactly one copy: a plain file beside its .zst twin may differ from it (a continuation).
         if len(copies) != 1 or not copies <= {target, Path(str(target) + ".zst")}:
             return False
-        if str(home) not in references:
-            references[str(home)] = codex_references(home)
-        if references[str(home)] is None:
-            return False
-        if codex_thread_used(home, native_id, target, references[str(home)]):
+        folders = newest_folders(home)
+        known = references.get(str(home))
+        if known is None or known[1] != folders or time.monotonic() - known[0] > REFERENCES_SECONDS:
+            known = references[str(home)] = (time.monotonic(), folders, codex_references(home))
+        needed = known[2]
+        if needed is None or codex_thread_used(home, native_id, target, needed):
             return False
         if check:
             return True  # a dry run asks only whether the copy could go
+        if servers is not None:
+            deleted = codex_app.delete_thread(servers, adapter.installation.executable, home, native_id, still)
+            if deleted is not None:
+                return deleted
+        if not still():
+            return False
         try:
             result = subprocess.run([adapter.installation.executable, "delete", "--force", native_id],
-                                    env=dict(os.environ, CODEX_HOME=str(home)), stdin=subprocess.DEVNULL,
+                                    env=codex_app.environment(adapter.installation.executable, home), stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.SubprocessError):
@@ -424,79 +447,41 @@ def codex_delete(adapters):
 UUID_BYTES = re.compile(rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
-def _first_zstd_line(path, limit=4 << 20):
-    """Read up to limit bytes of the first line from a .jsonl.zst rollout."""
-    with path.open("rb") as stream:
+def newest_folders(home):
+    """Modification times of the folders Codex starts rollouts in now: a new one changes them."""
+    times = []
+    for days in (-1, 0, 1):  # its local date, which can turn meanwhile
+        folder = home / "sessions" / time.strftime("%Y/%m/%d", time.localtime(time.time() + days * 86400))
         try:
-            from compression import zstd
-        except ImportError:
-            zstd = None
-        if zstd is not None:
-            try:
-                with zstd.ZstdFile(stream) as decoded:
-                    line = decoded.readline(limit)
-            except (zstd.ZstdError, EOFError, OSError) as exc:
-                raise SyncError("cannot decompress {}: {}".format(path, exc))
-            if stream.tell() == 0:
-                raise SyncError("cannot decompress {}: empty file".format(path))
-            return line
-        try:
-            import zstandard
-        except ImportError:
-            data = read_zstd(path, stream, limit)
-            newline = data.find(b"\n")
-            return data[:newline + 1] if newline >= 0 else data
-        try:
-            decompressor = zstandard.ZstdDecompressor()
-            decoder = decompressor.decompressobj()
-            buf = bytearray()
-            for block in iter(lambda: stream.read(1024), b""):
-                while block:
-                    if decoder.eof:
-                        decoder = decompressor.decompressobj()
-                    chunk = decoder.decompress(block)
-                    if chunk:
-                        newline = chunk.find(b"\n")
-                        if newline >= 0:
-                            buf.extend(chunk[:newline + 1])
-                            return bytes(buf[:limit])
-                        remaining = limit - len(buf)
-                        buf.extend(chunk[:remaining])
-                        if len(buf) >= limit:
-                            return bytes(buf)
-                    block = decoder.unused_data
-            if not decoder.eof:
-                raise SyncError("cannot decompress {}: empty or truncated file".format(path))
-        except (zstandard.ZstdError, EOFError, OSError) as exc:
-            raise SyncError("cannot decompress {}: {}".format(path, exc))
-        if not buf:
-            raise SyncError("cannot decompress {}: empty file".format(path))
-        return bytes(buf)
+            times.append(folder.stat().st_mtime_ns)
+        except OSError:
+            times.append(None)
+    return times
 
 
 def codex_references(home):
-    """Thread ids that any rollout's first record (its session_meta) names besides its own: a
-    fork names the thread it was forked from (history_base, forked_from_id). Over-inclusion only
-    keeps more threads. Returns None when a compressed rollout cannot be read so callers delete
-    nothing in that Codex home."""
+    """Thread ids that a rollout's first record (its session_meta) names besides its own: a fork
+    names the thread it was forked from (history_base, forked_from_id), and Codex deletes that thread
+    although the fork needs it. Over-inclusion only keeps more threads. None: a rollout could not be
+    read, so any thread may be needed."""
     found = set()
     for folder in ("sessions", "archived_sessions"):
         for path in (home / folder).glob("**/rollout-*.jsonl*"):
-            name = path.name
-            if name.endswith(".jsonl.zst"):
-                try:
-                    line = _first_zstd_line(path)
-                except (OSError, SyncError):
-                    return None
-            elif name.endswith(".jsonl"):
-                try:
+            if not path.name.endswith((".jsonl", ".jsonl.zst")):
+                continue
+            try:
+                if path.suffix == ".zst":
+                    line = zstd_first_line(path, 4 << 20)
+                else:
                     with path.open("rb") as stream:
                         line = stream.readline(4 << 20)
-                except OSError:
-                    continue
-            else:
-                continue
-            own = re.search(r"([0-9a-f-]{36})\.jsonl(?:\.zst)?$", name)
+            except SyncError:
+                if zstd_available():
+                    continue  # damaged: Codex cannot read this thread either
+                return None
+            except OSError:
+                return None
+            own = re.search(r"([0-9a-f-]{36})\.jsonl", path.name)
             found.update(m.decode() for m in UUID_BYTES.findall(line) if not own or m.decode() != own.group(1))
     return found
 
@@ -509,10 +494,7 @@ def codex_thread_used(home, native_id, target, references=None):
 
     Anything missing or unreadable counts as used, so an unknown layout never allows a delete.
     """
-    def newest(pattern):
-        found = sorted(home.glob(pattern), key=lambda p: int(re.sub(r"\D", "", p.stem) or 0))
-        return found[-1] if found else None
-    state, history = newest("state_*.sqlite"), newest("thread_history_*.sqlite")
+    state, history = codex_app.newest_database(home, "state_*.sqlite"), codex_app.newest_database(home, "thread_history_*.sqlite")
     if state is None:
         return True
     try:
@@ -539,9 +521,10 @@ def codex_thread_used(home, native_id, target, references=None):
             if any(column[1] == "attached_thread_parent_id" for column in db.execute("PRAGMA table_info(threads)")) and \
                     db.execute("SELECT 1 FROM threads WHERE attached_thread_parent_id=? LIMIT 1", (native_id,)).fetchone():
                 return True
-        refs = codex_references(home) if references is None else references
-        if refs is None or native_id in refs:
-            return True  # unreadable compressed rollout or a fork depends on it
+        if references is None:
+            references = codex_references(home)
+        if references is None or native_id in references:
+            return True  # a fork depends on it, or may
         if history is not None:
             with contextlib.closing(sqlite3.connect(history.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
                 turns = db.execute("SELECT count(*) FROM thread_turns WHERE thread_id=?", (native_id,)).fetchone()[0]
@@ -555,7 +538,7 @@ def codex_thread_used(home, native_id, target, references=None):
                 ("state_*.sqlite", "thread_attachments", "SELECT 1 FROM thread_attachments WHERE thread_id=? LIMIT 1"),
                 ("state_*.sqlite", "thread_spawn_edges",
                  "SELECT 1 FROM thread_spawn_edges WHERE parent_thread_id=?1 OR child_thread_id=?1 LIMIT 1")):
-            database = newest(pattern)
+            database = codex_app.newest_database(home, pattern)
             if database is None:
                 continue
             with contextlib.closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
@@ -673,6 +656,19 @@ def execute(args):
     directory = (Path(args.state_dir).expanduser() if args.state_dir else state_dir()).absolute()
     if args.command == "update":
         return update(args)
+    scheduled = args.command == "sync" and args.quiet and not args.dry_run and config.get("auto_update") is not False
+    try:
+        status = run_command(args, config, directory)
+    except Exception:
+        if scheduled:  # a newer release may fix what stopped this one
+            releases.self_update(directory, managed_prefix)
+        raise
+    if scheduled and not config_removed(args):
+        releases.self_update(directory, managed_prefix)
+    return status
+
+
+def run_command(args, config, directory):
     installations = discover(config, args.refresh, args.dry_run, directory,
                              probe=args.refresh or args.command in ("doctor", "discover"))
     args.plugin_errors = []
@@ -685,10 +681,13 @@ def execute(args):
     if args.command in ("doctor", "discover"):
         report = [dict(asdict(i), endpoint=i.endpoint, mode="native + context" if adapters[i.endpoint].native_import else "context",
                        format=adapters[i.endpoint].format_name) for i in installations]
+        updates = releases.status(directory, managed_prefix) if args.command == "doctor" else None
         if args.json:
-            emit({"installations": report, "cache": str(directory / "discovery.json"), "cache_ttl_seconds": 86400}, args)
+            emit(dict({"installations": report, "cache": str(directory / "discovery.json"), "cache_ttl_seconds": 86400},
+                      **{"updates": updates} if updates else {}), args)
         else:
-            emit(["{}: {} | {} | {}".format(i["endpoint"], i["executable"] or "not installed", i["version"], i["mode"]) for i in report], args)
+            emit(["{}: {} | {} | {}".format(i["endpoint"], i["executable"] or "not installed", i["version"], i["mode"]) for i in report]
+                 + ([releases.describe(updates)] if updates else []), args)
         return 0
     if args.command in ("install", "uninstall"):
         changes = setup(adapters, directory, config, args.config, args.command == "uninstall", args.dry_run,
@@ -699,9 +698,15 @@ def execute(args):
         return 0
     if args.command == "hook":
         return run_hook(args, adapters, config, directory)
+    if args.command == "clean-imports":
+        return clean_imports(args, adapters, config, directory)
     queued = args.command == "sync" and args.queued and not args.dry_run
     args.engine_ready = False
-    args.after_release = []
+    args.after_release, args.codex_imports = [], {}
+
+    def list_imports():
+        everything = args.command == "sync" and not any((args.project, args.session, args.source, args.to_codex, args.queued))
+        codex_app.list_imports(directory, adapters, config, args.codex_imports, everything)
     try:
         status, pending_launch = run_locked(args, adapters, config, directory, QUEUED_LOCK_WAIT if queued else 0)
     except Busy:
@@ -713,7 +718,9 @@ def execute(args):
             return 0  # uninstalled while waiting: queue nothing into the purged state
         if args.project or args.for_hook:
             add_pending(directory, {"project": args.project, "hook": args.for_hook})
-        return drain_after_release(args, adapters, config, directory)
+        status = drain_after_release(args, adapters, config, directory)
+        list_imports()
+        return status
     except Exception:
         # This process held the lock and failed after its engine was ready: requests queued
         # meanwhile go to a detached sync, which can take them. A failure to open the index (or a
@@ -735,6 +742,8 @@ def execute(args):
         else:
             # Requests queued while this command held the lock; a detached sync takes them.
             hand_on_pending(args, directory)
+        if not pending_launch:  # Codex lists what it opens itself
+            list_imports()
     if pending_launch:
         # Ctrl-C belongs to the interactive harness. A no-op handler (unlike SIG_IGN)
         # is reset to the default in the child on exec.
@@ -910,6 +919,25 @@ def drain_pending(engine, directory, args):
     return results, taken
 
 
+def clean_imports(args, adapters, config, directory):
+    """See cleanup. It takes no lock, and prints each copy as it goes."""
+    servers = {}
+
+    def tell(entry):
+        write_output("{}  {}  {:.1f} KB  {} ({}): {}".format(entry["destination"], entry["native_id"], entry["bytes"] / 1e3,
+                                                             entry["source"], entry["reason"], " ".join(entry["title"].split())[:60]))
+    try:
+        report = cleanup.clean(directory, adapters, codex_delete(adapters, servers), args.dry_run,
+                               tell=None if args.json or args.quiet else tell, harnesses=native_from(config))
+    finally:
+        for server in servers.values():
+            if server is not None:
+                server.close()
+    emit(report if args.json else "{} {} unused import(s), {:.1f} MB; kept {} that changed, are recent or may be in use".format(
+        "Would remove" if args.dry_run else "Removed", len(report["removed"]), report["bytes_freed"] / 1e6, len(report["kept"])), args)
+    return 0
+
+
 def drain_after_release(args, adapters, config, directory):
     """Requests queued after the last drain but before the lock was released."""
     status = 0
@@ -921,6 +949,7 @@ def drain_after_release(args, adapters, config, directory):
                 if config_removed(args):
                     return status  # uninstalled meanwhile: nothing to drain, nothing to recreate
                 engine = Engine(adapters, directory, False, config)
+                engine.codex_imports = args.codex_imports
                 try:
                     taken = drain_pending(engine, directory, args)[1]
                     report_errors(engine, args)
@@ -940,7 +969,7 @@ def newest_foreign(engine, project, destination):
     """The project's newest conversation from another harness. It is chosen from the sync summaries,
     so only that one is decoded; a summary that no longer matches falls back to a full scan."""
     def pick(sessions):
-        return next((s for s in sessions if s.endpoint != destination), None)
+        return next((s for s in sessions if s.endpoint != destination and HOST_STARTED not in getattr(s, "issues", ())), None)
     session = pick(engine.scan(project=project, _summary_sources={}))
     if not isinstance(session, SyncSummary):
         return session
@@ -956,6 +985,7 @@ def run_locked(args, adapters, config, directory, wait=0):
         if config_removed(args):
             raise SyncError("the configuration was removed while waiting for the sync lock (uninstalled?); nothing done")
         engine = Engine(adapters, directory, args.dry_run, config)
+        engine.codex_imports = args.codex_imports
         if args.command == "sync":
             engine.errors += args.plugin_errors
         args.engine_ready = True
@@ -981,7 +1011,7 @@ def run_locked(args, adapters, config, directory, wait=0):
                     source_sha = session.source_sha
                 else:
                     raw = Path(args.file).read_bytes()
-                    # An archive file of either format can be imported; v2 blobs resolve beside it.
+                    # An archive file of any version can be imported; its blobs resolve beside it.
                     session = Session.from_dict(internalize(loads(raw), args.file))
                     source_sha = digest(raw)
                 if args.project:
@@ -1066,7 +1096,7 @@ def run_locked(args, adapters, config, directory, wait=0):
                     # Runs under the sync lock taken above, so no scheduled sync writes meanwhile.
                     report.update(compact_archives(directory, args.dry_run))
                     report.update(engine.store.compact())
-                    text += "\n{}{} archive(s) with inline images ({:.1f} MB -> {:.1f} MB); {} {} index row(s); index {:.1f} MB -> {:.1f} MB".format(
+                    text += "\n{}{} archive(s) to the current format ({:.1f} MB -> {:.1f} MB); {} {} index row(s); index {:.1f} MB -> {:.1f} MB".format(
                         "Would convert " if args.dry_run else "Converted ", report["archives_converted"],
                         report["archive_bytes_before"] / 1e6, report["archive_bytes_after"] / 1e6,
                         "would compress" if args.dry_run else "compressed", report["index_rows_compressed"],
@@ -1090,42 +1120,68 @@ def run_locked(args, adapters, config, directory, wait=0):
     return status, pending_launch
 
 
+# Everything install.py writes, and what Python adds.
+INSTALLED_FILES = {"agent_session_sync", "agent-session-sync.py", "memory-sync.py", "install.py", "pyproject.toml",
+                   "README.md", "LICENSE", "__pycache__", releases.PINNED}
+
+
+def managed_prefix():
+    """The --prefix this copy was installed with, or None when the installer did not make it.
+
+    The installer deletes the PREFIX/current it replaces, so any other file there rules it out:
+    a git checkout can also be in a directory named current."""
+    root = Path(__file__).resolve().parents[1]
+    try:
+        if root.name == "current" and INSTALLED_FILES.issuperset(os.listdir(str(root))):
+            return root.parent
+    except OSError:
+        pass
+    return None
+
+
 def update(args):
-    """Run the published installer at a pinned commit; it updates code and automation in place."""
-    import tempfile
-    import urllib.request
+    """Run a release's published installer; it updates code and automation in place."""
     if args.memories:
         # The installer refreshes the automation already in place; it never adds any.
         raise SyncError("update keeps the automation already in place; enable the memory companion "
                         "with `agent-session-sync install --memories`")
-    repo = "faratech/agent-session-sync"
-    def fetch(url):
-        request = urllib.request.Request(url, headers={"User-Agent": "agent-session-sync-updater"})
-        with urllib.request.urlopen(request, timeout=60) as response:
-            return response.read()
-    try:
-        sha = args.ref if re.fullmatch(r"[0-9a-f]{40}", args.ref) else json.loads(fetch("https://api.github.com/repos/{}/commits/{}".format(repo, args.ref)))["sha"]
-        source = fetch("https://raw.githubusercontent.com/{}/{}/install.py".format(repo, sha))
-        compile(source, "install.py", "exec")
-    except (OSError, ValueError, KeyError, SyntaxError) as exc:
-        raise SyncError("cannot fetch the installer for {}: {}".format(args.ref, exc))
-    if b'"""agent-session-sync installer' not in source:
-        raise SyncError("the fetched installer is not this project's installer")
-    with tempfile.TemporaryDirectory() as directory:
-        installer = Path(directory) / "install.py"
-        installer.write_bytes(source)
-        command = [sys.executable, str(installer), "--ref", sha]
+    if args.check and args.ref:
+        raise SyncError("--check looks up the newest release; it takes no --ref")
+    if args.unsigned and not args.ref:
+        raise SyncError("--unsigned needs --ref")
+    if args.ref and not args.unsigned and not re.match(r"v\d", args.ref):
+        raise SyncError("{} is not the tag of a release, so it is not signed; add --unsigned to install it all the same".format(args.ref))
+    ref, prefix = args.ref, managed_prefix()
+    if ref is None:
+        version, ref = releases.latest()
+        newer = releases.newer(version)
+        if args.check:
+            emit({"installed": __version__, "release": version, "update_available": newer} if args.json else
+                 "agent-session-sync {} is installed; {}".format(__version__, "{} is available: run `agent-session-sync update`".format(version)
+                                                                 if newer else "the newest release is " + version), args)
+            return 0
+        if not newer and releases.number(version) != releases.number(__version__):
+            if prefix and not args.dry_run and releases.pinned(prefix):
+                (prefix / "current" / releases.PINNED).unlink()
+            message = "agent-session-sync {} is newer than the newest release, {}; nothing was installed. `--ref main --unsigned` installs the " \
+                      "development version, `--ref {}` this release.".format(__version__, version, ref)
+            emit({"ref": ref, "commit": None, "dry_run": args.dry_run, "status": 0, "output": [message]} if args.json else message, args)
+            return 0
+    # The installer gets a commit. This names what the user chose, for the note in the installed copy.
+    environment = dict(os.environ, AGENT_SESSION_SYNC_PIN=args.ref or "")
+    with releases.installer(ref, unsigned=args.unsigned) as (command, sha):
         if getattr(args, "state_dir", None):
             command += ["--state-dir", str(Path(args.state_dir).expanduser().absolute())]
+        if prefix:
+            command += ["--prefix", str(prefix)]
         if args.dry_run:
             command.append("--dry-run")
         if not (args.json or args.quiet):
-            return subprocess.call(command)
+            return subprocess.call(command, env=environment)
         # The installer always narrates; keep that out of machine-readable or quiet output.
-        process = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 text=True, encoding="utf-8", errors="replace")
+        process = releases.captured(command, env=environment)
         if args.json:
-            emit({"ref": args.ref, "commit": sha, "dry_run": args.dry_run, "status": process.returncode,
+            emit({"ref": ref, "commit": sha, "dry_run": args.dry_run, "status": process.returncode,
                   "output": process.stdout.splitlines()}, args)
         elif process.returncode:
             sys.stderr.write(process.stdout)

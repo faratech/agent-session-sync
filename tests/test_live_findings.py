@@ -329,7 +329,8 @@ class PruneReadsLittle(Workspace):
         image = "data:image/png;base64," + base64.b64encode(os.urandom(MIN_BLOB_CHARS)).decode("ascii")
         session = self.read("muse")
         session.events.append(Event("img", "attachment", "shot", data={"image_url": image, "ünïcode": [image]}))
-        data, blobs = archive_bytes(session)
+        content, blobs = archive_bytes(session)
+        data = b"".join(content)
         path = self.base / "archives" / "conversation" / "rev.json"
         path.parent.mkdir(parents=True)
         path.write_bytes(data)

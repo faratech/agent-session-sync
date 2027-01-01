@@ -20,7 +20,8 @@ agent-session-sync --install
 The installer needs only Python 3.8+. It installs a managed copy under
 `~/.local/share/agent-session-sync` with launchers in `~/.local/bin` (on Windows,
 `%LOCALAPPDATA%\agent-session-sync` with `.cmd` launchers in its `bin`), pinned to
-one commit (`--ref TAG|BRANCH|SHA`, default `main`).
+one commit (`--ref TAG`, default the newest release). It [updates
+itself](#automatic-updates) unless you chose a tag or branch.
 When agent-session-sync is already a uv or pipx tool, it upgrades that tool instead.
 Alternatively `uv tool install .` or `pipx install .` from a checkout, or run the
 checkout directly: `python3 agent-session-sync.py doctor`. Keep the package
@@ -35,7 +36,12 @@ tool is installed, including v1 single-script installs:
 curl -fsSL https://raw.githubusercontent.com/faratech/agent-session-sync/main/install.py | python3 - --dry-run
 curl -fsSL https://raw.githubusercontent.com/faratech/agent-session-sync/main/install.py | python3 -
 agent-session-sync update                # v2 installs; --ref and --dry-run work too
+agent-session-sync update --check        # only say whether a newer release exists
 ```
+
+Both install the newest [release](https://github.com/faratech/agent-session-sync/releases);
+`--ref main --unsigned` installs the development version instead. Both refuse anything
+that is not a [signed release](#signed-releases) unless you add `--unsigned`.
 
 The installer detects the automation already in place (v1 or v2 cron lines,
 scheduled tasks, harness hooks, the memory companion) and re-points exactly that
@@ -45,15 +51,65 @@ when the environment now points elsewhere. If they name more than one, the
 installer lists them, changes nothing, and asks for `--state-dir PATH`. On
 Windows it cannot read the directory from a scheduled task; without hooks, pass
 `--state-dir` if you installed with one.
+`agent-session-sync update` also keeps the location of a managed install made
+with the installer's `--prefix PATH`, unless a uv or pipx tool exists: that is
+upgraded instead (see above).
 Machines that only use the CLI get new code and no automation.
 Automation that runs from a git checkout of this repository is left alone (update
 it with `git pull`); `--managed` moves it to the managed install. v1's own
 `--update` cannot install v2; run the installer once on those machines.
 
+### Automatic updates
+
+A managed install, which is what the installer makes, keeps itself up to date. Once a
+day, a scheduled or hook-started sync asks GitHub for the newest release when it is
+done. If that is newer, it runs the release's installer:
+
+- only a published release with a higher version and a valid
+  [signature](#signed-releases) is installed;
+- the new version must start here and accept your configuration before it takes the
+  place of the old one;
+- only the program is replaced. Hooks and the schedule stay exactly as they are; if a
+  release changes those, its notes say so, and `agent-session-sync update` renews them;
+- without an answer from GitHub it tries again an hour later, silently.
+
+On Linux and macOS, `sync.log` says when an update was made or failed; on every system
+`agent-session-sync doctor` shows the version and the last error. To turn this off, set
+`"auto_update": false` in the configuration the automation uses, `automation-config.json`
+in the state directory. A version you chose with `--ref` stays until you install another
+one, as `agent-session-sync update` does. Two exceptions do not count as a choice: a full
+commit hash given to the installer, and `update --ref` typed in release 2.4.0, which does
+not pass it on; from there use the installer with a tag. Checkouts and uv or pipx tools
+never update themselves; run `agent-session-sync update` for those tools.
+
+### Signed releases
+
+Since 2.5.0 each release carries a list of its files, `release.json`, signed with a key that
+is not on GitHub. `update`, the daily check and the installer have the public key. They check
+the signature, and every file against the list, before they run anything they downloaded. So
+someone who takes over the repository or its workflows, or who reads and changes the
+connection, cannot make an installed copy run their code. A refused release changes nothing;
+`sync.log` and `agent-session-sync doctor` name the reason.
+
+What this does not cover:
+
+- the first `install.py` you download, and the update from 2.4.1 or earlier, which checks
+  nothing. Both rely on GitHub and the connection;
+- `--unsigned`, which installs any branch, tag or commit, such as `main` or a release before
+  2.5.0, on the same terms.
+
+Each list also has a GitHub build attestation, which you can check with
+`gh attestation verify release.json --repo faratech/agent-session-sync`.
+[docs/releasing.md](docs/releasing.md) describes how releases are signed.
+
+### What an installation adds
+
 Installation adds a two-minute scheduler (cron on Linux/macOS, Task Scheduler on
 Windows) and hooks for detected Claude, Muse, Antigravity, and Copilot
 installations. Start a new harness session to load its hooks. Codex history is
-picked up by the scheduler and by the other harnesses' hooks.
+picked up by the scheduler and by the other harnesses' hooks. The Windows task
+also runs on battery, as cron does. Without Git Bash, Claude on Windows runs its
+hooks in PowerShell and gets them in that form; install again if you remove Git Bash.
 
 Hooks answer their harness at once. Only a start hook that injects context (see
 below) does work while the harness waits. It reuses a handoff that is already
@@ -77,6 +133,16 @@ No per-switch handoff command is required:
 | Antigravity (`agy`) | Latest foreign conversation for the workspace injected by a new-session hook |
 | GitHub Copilot CLI (`copilot`) | Latest foreign conversation for the project injected by a new-session hook |
 
+`codex resume` lists only the threads in Codex's own database, and Codex does not
+notice a new rollout by itself. After a sync that imported a conversation, this tool
+therefore runs `codex app-server` for a moment and has Codex read the new threads,
+which adds them to that list. This uses no credentials, network or model, and happens
+after the sync lock is released. Each new state of a conversation is a new import, so
+while you keep working in the other app, the list gets the next one when you pause for
+five minutes, or after half an hour. Imports that are still missing are tried again
+once an hour. Set `list_codex_imports` to `false` in the config file to leave this out;
+`codex resume <id>` opens an import that is not listed too.
+
 Only a conversation active within the last `auto_handoff_max_age_hours` (default
 2; `null` removes the limit) is injected. An older one is usually unrelated to the
 task a new session starts. A session that started with injected context is
@@ -99,7 +165,8 @@ agent-session-sync open agy --project . --dry-run
 `doctor` reports executable paths, versions, data roots, and transfer modes.
 Discovery searches `PATH`, common user installations, npm/pnpm and Cargo
 locations, Homebrew, and Windows npm, Scoop, WinGet, and App Paths. Windows
-`.exe`, `.cmd`, and `.bat` launchers are recognized.
+`.exe`, `.cmd`, and `.bat` launchers are recognized; the current directory is not
+searched there.
 
 Every run looks for the executables, so newly installed and removed ones are
 noticed at once. Only `doctor`, `discover` and `--refresh` ask them for their
@@ -167,10 +234,11 @@ historical text blocks, avoiding mismatched tool-call protocols. Large tool
 blocks and oversized turns can be shortened in context. Attachments remain
 references; binary assets are not copied. Hidden reasoning, injected workspace
 instructions, and harness-generated turns (task notifications, goal
-continuations, tool-task output) are excluded. Prompts typed while an agent is
-working and slash-command arguments such as `/goal <objective>` are kept, and
-Claude conversations are followed across `/compact` boundaries and parallel tool
-calls. No model-generated summary is required.
+continuations, tool-task output, API errors, interruption markers) are excluded.
+Prompts typed while an agent is working, skill and custom command names, and
+slash-command arguments such as `/goal <objective>` are kept, and Claude
+conversations are followed across `/compact` boundaries and parallel tool calls.
+No model-generated summary is required.
 
 Bounded context prioritizes the latest user request and assistant conclusion over
 older tool output. The complete handoff note is kept in the manifest and survives
@@ -189,15 +257,24 @@ Writes are atomic and deterministic, and sync runs share a lock. Continued or
 unfamiliar destinations are never overwritten, and a native history that already
 exists is never rewritten. Symlinked destinations are written through. An unfinished final JSONL record
 is deferred. A record torn by an interleaved writer, or cut short by a crash
-before the writer continued, is dropped and reported as a session issue; other
-malformed transcripts are refused. Dry runs create no state, locks, archives, or
-hooks.
+before the writer continued, is dropped and reported as a session issue; every
+complete record on the same line is kept. Other malformed transcripts are refused.
+Dry runs create no state, locks, archives, or hooks.
 
 Antigravity's full transcript is preferred over its compact transcript. Its
 workspace comes from `history.jsonl`, `cache/conversation_metadata.json`, and
 `cache/last_conversations.json`, and hooks capture associations for new sessions.
 Conversations still without a workspace are skipped during automatic sync; use
-`workspace_map` or an explicit `--project` handoff for them.
+`workspace_map` or an explicit `--project` handoff for them. Conversations of
+Antigravity subagents are not sessions of their own: they are not listed or
+synced, and cannot be handed off by id. Hand off the conversation that started
+them instead.
+
+A Claude session that a program started with a prompt of its own, and in which nobody
+typed anything, is left out of automatic sync, of injected context and of the
+conversation `open` picks. `list` shows it, and `handoff` with its id still transfers
+it. Runs of `claude -p` and of SDK programs that pass on what a person asked are
+ordinary conversations.
 
 ## Configuration and additional harnesses
 
@@ -276,9 +353,13 @@ parsed; completed transfers repair missing generated artifacts. A transcript tha
 grows while it is read is read up to its size at open, since JSONL histories are
 append-only.
 
-Native JSON and JSONL transcript reads are limited to 256 MiB, including after
-decompressing a Codex rollout. A scan reports an oversized transcript by path
-and continues with other sessions. The harness's original file stays in place.
+Codex and Claude transcripts are read line by line. Records that are no part of the
+conversation (encrypted reasoning, token counts, request logs, second copies of a
+tool's output) are left out on the way, so memory use follows what is kept and not the
+size of the file. What is kept of one conversation is limited to 256 MiB, and a file to
+2 GiB, or to 256 MiB for the other harnesses, whose records are all kept. A compressed
+Codex rollout counts with its decompressed size. A scan reports an oversized transcript
+by path and continues with other sessions. The harness's original file stays in place.
 
 A transcript of 32 MB or more that changed in the last two minutes is still being
 written. Its full document isn't cached, because it would be stale within seconds.
@@ -290,30 +371,62 @@ writes a complete archive.
 ### Archive format
 
 An archive is `archives/<conversation>/<revision>.json`, the complete portable
-session (schema version 1), with a readable `.md` beside it. Conversations with
-screenshots used to repeat the same base64 images in every snapshot, so archive
-format version 2 stores each inline `data:image/...;base64,` string of 64 KB or
-more once, as the decoded image file `archives/blobs/<sha256>.<ext>`, and puts the
-blob's path relative to the archive file where the string was. A top-level
-`blobs` list names every replaced value:
+session (schema version 1), with a readable `.md` beside it. It is ordinary
+uncompressed JSON. Archive format version 3 stores nothing large twice:
+
+- **Images.** Screenshots used to repeat in every snapshot of a conversation. Each
+  inline image of 64 KB or more is stored once, as the decoded image file
+  `archives/blobs/<sha256>.<ext>`, and the blob's path relative to the archive file
+  takes its place. An image is a `data:image/...;base64,` string or the `data` of a
+  `{"type": "base64", "media_type": "image/..."}` source, as Claude records it. The
+  top-level `blobs` list names every replaced value.
+- **Tool results.** The text of a tool result (`text`) is mostly a copy of the result
+  as the harness recorded it (`data.output`). Such an event has
+  `"text_from": "data.output"` and no `text`: read the output there.
 
 ```json
 {
-  "archive_version": 2,
+  "archive_version": 3,
   "blobs": [{"path": ["events", 3, "data", "output", 1, "image_url"],
              "file": "../blobs/<sha256>.png",
              "prefix": "data:image/png;base64,",
              "sha256": "<sha256>"}],
-  "events": [...],
+  "events": [{"kind": "tool_result", "text_from": "data.output",
+              "data": {"output": "42 tests passed ..."}, ...}, ...],
   "schema_version": 1
 }
 ```
 
-To restore the session, replace each listed value with `prefix` plus the base64 of
-the file; only listed paths are references. An archive without such images is
-written exactly as version 1, and version 1 archives still load. A missing or
-changed blob is an error. `import` accepts either format and resolves blobs beside
-the file given. The `.md` transcripts are unchanged.
+To restore the session, first replace each listed value with `prefix` (empty for a
+base64 source) plus the base64 of the file; only listed paths are references. Then
+the text of an event with `text_from` is the text of its `data.output`:
+
+- The text of a string is the string.
+- The text of a list is that of its items, without the empty ones, joined by line
+  breaks. Items other than strings and objects are skipped, also a list in a list.
+- An object whose `type` (or `kind`, if it has no `type`) is `text`, `input_text` or
+  `output_text` is a text block: its text is its `text`, if that is a string.
+- The text of any other object is that of its `content`.
+- Everything else has an empty text, and so has a list or object inside 16 others.
+
+This rule belongs to version 3 and does not change. Sync applies it before it leaves a
+text out, and stores the text (as it does one under 64 characters) when the result is
+not exactly the same.
+
+An archive with nothing to move or leave out is written exactly as version 1.
+Archives of version 1 and of version 2 (releases 2.2.0 to 2.4.0: `data:image/` strings
+only) still load, and one that exists for a revision is kept as it is. A missing or
+changed blob is an error when an archive is read; the next handoff of the same revision
+writes a missing one again. `import` accepts every version and resolves blobs beside
+the file given. `export` always writes the version 1 session, which older releases can
+import. The `.md` transcripts are the same in all versions.
+
+A release never overwrites an archive of a version it does not know, and reports an
+error for a conversation that needs one, also for the continuation of an import whose
+earlier history is in it. Releases 2.2.0 to 2.4.0 do not report that last case: if you
+go back to one of them, a continued import whose history is in a version 3 archive is
+handed on with only the shortened context it was imported with and its new turns. The
+archives stay, so new handoffs are complete again after an upgrade.
 
 ### Retention
 
@@ -345,8 +458,8 @@ agent-session-sync prune --compact-store    # also convert older archives and co
 ```
 
 `--compact-store` is a one-time conversion for state written by earlier releases.
-Under the sync lock it rewrites version 1 archives that inline large images as
-version 2 (checking that each restores the same session, and keeping its
+Under the sync lock it rewrites archives of versions 1 and 2 as version 3 where that
+makes them smaller (checking that each restores the same session, and keeping its
 modification time), compresses large index rows, and runs `VACUUM`. New archives
 and rows are written compactly without it. Image blobs no archive references are
 removed by prune once they are an hour old.
@@ -385,6 +498,23 @@ With no Codex index to check, nothing is deleted. Codex deletions take seconds e
 they run after the sync lock is released, and each copy is checked again right before
 it goes.
 
+Releases before 2.3.0 also imported conversations that sync leaves out now: Claude
+sessions a program started and nobody typed in, and Antigravity subagents. Prune keeps
+the newest import of each. To remove them once:
+
+```sh
+agent-session-sync clean-imports --dry-run  # list every copy that would go
+agent-session-sync clean-imports            # remove them
+```
+
+It removes a copy under the same conditions as prune (unchanged, over an hour old, no
+sign of use in Codex, allowed by `prune_native_copies`) and only while its source
+conversation is still on disk and can be read in full. A copy stays when you asked for
+that handoff, when you renamed the source, when the copy holds a prompt, or when a
+release before 2.2.0 made it, because those did not record which handoffs you asked
+for. The command does not hold up syncs, checks each copy again right before it goes,
+and can be stopped and run again.
+
 Set `prune_native_copies` to `false` to keep every copy, or to a list such as
 `["claude"]` to limit it to some destinations. Prune also drops index entries for
 transcripts that were deleted. They are a cache and are rebuilt if a file comes
@@ -401,6 +531,12 @@ read, the earlier parse is reused instead of decompressing it again.
 A compressed import counts as present, so it is never written again. Earlier
 releases did write some back beside the compressed copy. Prune removes such a plain
 copy while it still holds exactly what sync wrote; the compressed file always stays.
+
+A Codex thread that was forked, or whose earlier prompt was edited, continues an older
+rollout instead of copying it. Such a thread is read together with the rollouts it
+continues, up to the point it left them, within the same 256 MiB of kept records. If
+one of them is missing or does not fit, the newer turns are handed off with an issue
+saying so.
 
 Sync and the start hook's injection stop writing new handoffs when the state
 directory's disk has less than `min_free_gb` free (default 5; `0` turns the check
@@ -434,7 +570,8 @@ Settings are backed up before modification and unrelated entries are preserved.
 An Antigravity hook you paused with `"enabled": false` stays paused, and install
 says so.
 `--no-cron` and `--no-hooks` select one part. `update` (or `--update`) runs the
-published installer at a pinned commit; see "Update an existing installation".
+installer of the newest release; see "Update an existing installation". Install and
+uninstall wait for a running sync, up to five minutes; `--purge` does not wait.
 
 Recorded hook destinations support cleanup after disabling or removing profiles.
 Purge coordinates with running syncs and retains lock sentinels. When automation

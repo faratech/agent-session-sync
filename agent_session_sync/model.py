@@ -8,7 +8,7 @@ import uuid
 from dataclasses import asdict, dataclass, field as dataclass_field, fields
 from datetime import datetime, timezone
 
-from .io import LONE_SURROGATE, SyncError, digest, json_bytes
+from .io import LONE_SURROGATE, SyncError, session_json
 
 SCHEMA_VERSION = 1
 MARKER = "[agent-session-sync:v1 "
@@ -85,24 +85,7 @@ def event_fields(event):
     return {f.name: getattr(event, f.name) for f in EVENT_FIELDS}
 
 
-class Lazy(list):
-    """A list the pure-Python json encoder (JSONEncoder.iterencode) walks item by item,
-    converting each only as it is encoded. Not for json.dumps without an indent, whose C
-    encoder may read the (empty) list storage instead of iterating."""
-
-    def __init__(self, items, convert):
-        super().__init__()
-        self.items, self.convert = items, convert
-
-    def __len__(self):
-        return len(self.items)
-
-    def __iter__(self):
-        return (self.convert(item) for item in self.items)
-
-
 EVENT_FIELDS = fields(Event)
-REVISION_ENCODER = json.JSONEncoder(ensure_ascii=False, sort_keys=True, indent=2)
 
 
 @dataclass
@@ -179,22 +162,13 @@ class Session:
 
     @property
     def revision(self):
-        """sha256 of json_bytes of the identity fields and events, hashed as it is encoded.
-
-        The same bytes json_bytes would build (iterencode is what json.dumps joins), without
-        holding the whole indented document or deep copies of every event in memory.
-        """
+        """sha256 of json_bytes of the identity fields and events, hashed as it is encoded: neither the
+        whole document nor deep copies of every event are held in memory."""
         value = hashlib.sha256()
         document = {"key": self.key, "workspace": self.workspace, "title": self.title, "branch": self.branch,
-                    "parent": self.parent, "issues": self.issues, "events": Lazy(self.events, event_fields)}
-        try:
-            for chunk in REVISION_ENCODER.iterencode(document):
-                value.update(chunk.encode("utf-8"))
-        except UnicodeEncodeError as exc:
-            raise SyncError("value is not valid Unicode (lone surrogate): {}".format(exc))
-        except RecursionError:
-            raise SyncError("value is nested too deeply to serialize")
-        value.update(b"\n")
+                    "parent": self.parent, "issues": self.issues}
+        for piece in session_json(document, map(event_fields, self.events)):
+            value.update(piece)
         return value.hexdigest()
 
     @property
@@ -204,15 +178,9 @@ class Session:
     def to_dict(self):
         return asdict(self)
 
-    def document(self):
-        """to_dict's content without deep copies: the session's own values, for serializing only.
-
-        Events are a real list (of shallow dicts): the C json encoder used without an indent
-        may read a list subclass's storage directly instead of iterating it.
-        """
-        value = {f.name: getattr(self, f.name) for f in fields(self)}
-        value["events"] = [event_fields(event) for event in self.events]
-        return value
+    def head(self):
+        """to_dict's content without the events or any copies: the session's own values, for serializing only."""
+        return {f.name: getattr(self, f.name) for f in fields(self) if f.name != "events"}
 
     @classmethod
     def from_dict(cls, value):
@@ -236,12 +204,32 @@ def event_text(event, tool_cap=None):
     return event.text
 
 
-def markdown(session):
-    lines = ["# " + session.title, "", "Session: " + session.key,
-             "Workspace: " + (session.workspace or "unknown"), "Parent: " + (session.parent or "none"), ""]
+def json_parts(session):
+    """json.dumps(session.to_dict()) in parts, one for each event."""
+    separator = "{"
+    for field in fields(session):
+        yield separator + json.dumps(field.name) + ": "
+        separator = ", "
+        if field.name != "events":
+            yield json.dumps(getattr(session, field.name))
+            continue
+        yield "["
+        for index, event in enumerate(session.events):
+            yield (", " if index else "") + json.dumps(event_fields(event))
+        yield "]"
+    yield "}"
+
+
+def markdown_parts(session):
+    """The readable transcript, one event at a time."""
+    yield "\n".join(["# " + session.title, "", "Session: " + session.key,
+                     "Workspace: " + (session.workspace or "unknown"), "Parent: " + (session.parent or "none"), ""])
     for event in session.events:
-        lines.extend(["## {} {}".format(event.kind, event.timestamp), "", event_text(event), ""])
-    return "\n".join(lines)
+        yield "\n## {} {}\n\n{}\n".format(event.kind, event.timestamp, event_text(event))
+
+
+def markdown(session):
+    return "".join(markdown_parts(session))
 
 
 def imported_snapshot(session, source_path=None, source_sha=None):

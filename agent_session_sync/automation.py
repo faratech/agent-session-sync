@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import legacy
-from .io import SyncError, atomic_write, digest, json_bytes
+from .io import SyncError, atomic_write, digest, find_program, json_bytes
 from .ownership import command_owner, SESSION, MEMORY
 from .discovery import Installation, load_config, default_homes
 from .adapters import BUILTINS
@@ -41,7 +41,8 @@ def entry_command():
 
 def shell_command(argv, windows=None, powershell=False):
     if powershell:
-        return "& " + " ".join("'" + a.replace("'", "''") + "'" for a in argv)
+        # PowerShell takes typographic quotes for the ASCII one, so each kind is doubled.
+        return "& " + " ".join("'" + re.sub("(['\\u2018\\u2019\\u201a\\u201b])", r"\1\1", a) + "'" for a in argv)
     is_windows = os.name == "nt" if windows is None else windows
     if is_windows:
         # Every argument is quoted, including metacharacters in paths without spaces.
@@ -57,14 +58,10 @@ def windows_quote(arg):
     return '"' + arg + '"'
 
 
-SCHTASKS_TR_LIMIT = 261
-
-
 def schtasks_create(name, command, minutes):
-    """schtasks arguments, plus a task definition when /TR would exceed its limit."""
-    line = shell_command(command, windows=True)
-    if len(line) <= SCHTASKS_TR_LIMIT:
-        return ["schtasks", "/Create", "/TN", name, "/SC", "MINUTE", "/MO", str(minutes), "/F", "/TR", line], None
+    """schtasks arguments, to be followed by the path of a file holding the task definition, and
+    that definition. The /TR option would need no file, but it takes at most 261 characters and
+    cannot turn off the default of not running on battery."""
     # Imported here because it loads urllib.request, which every hook would pay for.
     from xml.sax.saxutils import escape
     start = datetime.now().replace(microsecond=0).isoformat()
@@ -74,7 +71,9 @@ def schtasks_create(name, command, minutes):
         '  <Triggers><TimeTrigger><Repetition><Interval>PT{}M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>'
         '<StartBoundary>{}</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>\n'
         '  <Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\n'
-        '  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><Enabled>true</Enabled></Settings>\n'
+        '  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>'
+        '<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>'
+        '<Enabled>true</Enabled></Settings>\n'
         '  <Actions Context="Author"><Exec><Command>{}</Command><Arguments>{}</Arguments></Exec></Actions>\n'
         '</Task>\n').format(minutes, start, escape(command[0]), escape(shell_command(command[1:], windows=True)))
     return ["schtasks", "/Create", "/TN", name, "/F", "/XML"], xml
@@ -96,6 +95,32 @@ def settings_path(adapter):
     if adapter.installation.harness == "agy":
         return Path.home() / ".gemini/config/hooks.json"
     return adapter.home / "settings.json"
+
+
+# Where Claude looks for Git Bash before it tries the folder of git itself.
+GIT_BASH = ("C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files (x86)\\Git\\bin\\bash.exe")
+
+
+def git_bash(settings):
+    """Whether Claude, with these settings, finds Git Bash on this Windows machine."""
+    variables = settings.get("env")
+    configured = variables.get("CLAUDE_CODE_GIT_BASH_PATH") if isinstance(variables, dict) else None
+    candidates = [configured or os.environ.get("CLAUDE_CODE_GIT_BASH_PATH")] + list(GIT_BASH)
+    git = find_program("git")
+    if git:
+        candidates.append(str(Path(git).parent.parent / "bin/bash.exe"))
+    return any(isinstance(path, str) and os.path.isfile(path) for path in candidates)
+
+
+def claude_command(argv, settings):
+    """The fields of a Claude hook that say what to run, in the shell Claude will use.
+
+    On Windows without Git Bash that is PowerShell, which prints a line of quoted strings unless
+    it starts with &. Where Git Bash exists the line stays as it was: an older Claude passes any
+    line to bash, where a leading & is a syntax error."""
+    if os.name == "nt" and not git_bash(settings):
+        return {"shell": "powershell", "command": shell_command(argv, powershell=True)}
+    return {"command": shell_command(argv)}
 
 
 def edit_hooks(adapter, command_base, uninstall=False):
@@ -156,8 +181,9 @@ def edit_hooks(adapter, command_base, uninstall=False):
                     groups.append(dict(group, hooks=kept))
             if not uninstall:
                 action = "start" if event == "SessionStart" else "stop"
-                groups.append({"matcher": "*" if name == "muse" else "", "hooks": [{"type": "command", "timeout": 120,
-                    "command": shell_command(command_base + ["hook", "--harness", adapter.endpoint, "--event", action])}]})
+                argv = command_base + ["hook", "--harness", adapter.endpoint, "--event", action]
+                command = claude_command(argv, cfg) if name == "claude" else {"command": shell_command(argv)}
+                groups.append({"matcher": "*" if name == "muse" else "", "hooks": [dict(command, type="command", timeout=120)]})
             if groups:
                 hooks[event] = groups
             elif entries:
@@ -201,7 +227,7 @@ def memory_hook_preview(path, raw, current, command, uninstall=False):
         if kept or not handlers:
             kept_groups.append(dict(group, hooks=kept))
     if not uninstall:
-        kept_groups.append({"matcher": "", "hooks": [{"type": "command", "command": shell_command(command), "timeout": 120, "async": True}]})
+        kept_groups.append({"matcher": "", "hooks": [dict(claude_command(command, cfg), **{"type": "command", "timeout": 120, "async": True})]})
     if kept_groups:
         hooks["Stop"] = kept_groups
     elif groups:
@@ -238,8 +264,14 @@ def recorded_adapters(directory):
     return adapters
 
 
+# A sync that reads every transcript again after an update can take minutes.
+LOCK_WAIT = 300
+
+
 def setup(adapters, directory, config, config_path=None, uninstall=False, dry_run=False, no_cron=False, no_hooks=False, memories=False, purge=False):
-    with single_flight(Path(directory).expanduser().absolute(), dry_run):
+    def waiting():
+        print("waiting for the running sync to finish", file=sys.stderr, flush=True)
+    with single_flight(Path(directory).expanduser().absolute(), dry_run, 0 if purge else LOCK_WAIT, waiting):
         memory_lock = None
         try:
             if uninstall and purge and memories and not dry_run:
@@ -287,11 +319,13 @@ def _setup(adapters, directory, config, config_path=None, uninstall=False, dry_r
         destinations[tuple(record.values())] = record
     captured["installed_hooks"] = list(destinations.values())
     automation_config = directory / "automation-config.json"
+    if "auto_update" not in captured and automation_config.is_file() and load_config(automation_config).get("auto_update") is False:
+        captured["auto_update"] = False  # turned off there: only its owner turns it on again
     if config_path is not None and not Path(config_path).expanduser().is_file():
         raise SyncError("selected configuration file does not exist: {}".format(Path(config_path).expanduser().resolve()))
     # Scheduler and hook processes read the captured copy, which includes resolved data roots.
     argv = entry_command() + ["--state-dir", str(directory), "--config", str(automation_config)]
-    previews, hook_paths, notes = {}, {}, []
+    previews, hook_paths, dropped, notes = {}, {}, set(), []
     if not no_hooks:
         for adapter in selected:
             if adapter.installation.harness == "codex":
@@ -311,6 +345,7 @@ def _setup(adapters, directory, config, config_path=None, uninstall=False, dry_r
                 path = settings_path(adapter).expanduser().resolve()
                 if path not in previews:
                     previews[path] = edit_hooks(adapter, argv, uninstall=True)
+                    dropped.add(path)
     session = legacy.session_spec()
     session.update(file="agent-session-sync.py", log=str(directory / "sync.log"), blurb="automatic harness handoffs")
     jobs = [(session, argv + ["sync", "--quiet"])]
@@ -380,7 +415,7 @@ def _setup(adapters, directory, config, config_path=None, uninstall=False, dry_r
     for path, raw, data, changed in previews.values():
         if not changed:
             continue
-        changes.append(("remove" if uninstall else "configure") + " hooks: " + str(path))
+        changes.append(("remove" if uninstall or path in dropped else "configure") + " hooks: " + str(path))
         if not dry_run:
             if raw is not None:
                 backup = path.with_name(path.name + ".bak-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f"))
@@ -399,17 +434,14 @@ def _setup(adapters, directory, config, config_path=None, uninstall=False, dry_r
                     if not dry_run:
                         command = [legacy._pythonw()] + command[1:]
                         arguments, xml = schtasks_create(spec["name"], command, legacy._minutes(spec["schedule"]))
-                        if xml is None:
-                            subprocess.run(arguments, check=True, capture_output=True, text=True)
-                        else:
-                            # Long commands are registered from a definition; Task Scheduler reads UTF-16.
-                            fd, definition = tempfile.mkstemp(prefix=".task-", suffix=".xml", dir=str(directory))
-                            try:
-                                with os.fdopen(fd, "wb") as stream:
-                                    stream.write(xml.encode("utf-16"))
-                                subprocess.run(arguments + [definition], check=True, capture_output=True, text=True)
-                            finally:
-                                os.unlink(definition)
+                        # Task Scheduler reads the definition as UTF-16.
+                        fd, definition = tempfile.mkstemp(prefix=".task-", suffix=".xml", dir=str(directory))
+                        try:
+                            with os.fdopen(fd, "wb") as stream:
+                                stream.write(xml.encode("utf-16"))
+                            subprocess.run(arguments + [definition], check=True, capture_output=True, text=True)
+                        finally:
+                            os.unlink(definition)
         elif cron_lines is not None and not dry_run:
             if cron_lines:
                 legacy._crontab_write(cron_lines)
@@ -419,7 +451,7 @@ def _setup(adapters, directory, config, config_path=None, uninstall=False, dry_r
         changes.append("purge state and logs: " + str(directory))
         if not dry_run:
             names = {"discovery.json", "sessions.sqlite3", "sessions.sqlite3-journal", "sessions.sqlite3-wal", "sessions.sqlite3-shm",
-                     "lock", "sync.log", "automation-config.json", "archives", "handoffs", "inbox", "pending", "state.json", "state-v1.json.bak"}
+                     "lock", "sync.log", "self-update.json", "automation-config.json", "archives", "handoffs", "inbox", "pending", "state.json", "state-v1.json.bak"}
             if memories:
                 names.update({"memory-state.json", "memory.lock", "memory-sync.log"})
             # A process can still be waiting on these exact inodes. Unlinking

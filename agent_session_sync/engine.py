@@ -1,19 +1,23 @@
 """Harness-independent discovery, branching, transfer planning, and application."""
 import copy
-import hashlib
+import functools
 import json
 import os
 import re
 import shutil
+import stat as stat_module
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
-from .adapters import BUILTINS, CommandAdapter, PARSER_VERSION, SessionRef, WORKSPACE_UNKNOWN, choose_title
-from .blobs import Blob, archive_bytes, blob_dir, internalize, read_archive, write_blob
-from .io import SyncError, atomic_write, digest, json_bytes, loads, native_places, normalized_workspace, resolved_workspace, SharedArtifact, atomic_share, zstd_available
-from .model import MARKER, Session, Event, identity, markdown, instant
+from .adapters import (Antigravity, BUILTINS, Codex, CommandAdapter, HOST_STARTED, PARSER_VERSION, SessionRef,
+                       WORKSPACE_UNKNOWN, choose_title)
+from .blobs import Blob, UnsupportedArchive, archive_bytes, blob_dir, read_archive, references_from_file, write_blob
+from .io import (SharedArtifact, Streamed, SyncError, TranscriptTooLarge, atomic_share, atomic_write, digest, file_pieces, file_sha, json_bytes, loads,
+                 native_places, normalized_workspace, resolved_workspace, utf8_pieces, zstd_available)
+from .model import MARKER, Session, Event, identity, instant, markdown_parts
 from .render import DEFAULT_BUDGET, RENDER_VERSION, compact, fits_hook_output, hook_output_limit, injection_budget, jsonl_bytes, native_plan
 from .store import Store
 
@@ -35,6 +39,9 @@ HOT_SECONDS = 120
 # Snapshots of one that large are rate-limited until it has been quiet this long. A long tool
 # call or model turn pauses the writes for minutes, so HOT_SECONDS would end the limit too soon.
 QUIET_SECONDS = 600
+# Raise it when Engine.lineage or the rule for skipping a session in scan changes: skips recorded
+# under another version are ignored.
+LINEAGE_VERSION = 1
 # What all external adapters together may take while a start hook waits for its context.
 INJECTION_ADAPTER_SECONDS = 10
 
@@ -45,6 +52,14 @@ def large(stat):
 
 def hot(stat, now=None):
     return large(stat) and (time.time() if now is None else now) - stat.st_mtime < HOT_SECONDS
+
+
+def whole(adapter, path, stat, copies=None):
+    """stat, with the size of the whole conversation for a transcript still being written: a small
+    Codex rollout can continue a large one, and each snapshot of it holds all of that history."""
+    if not stat or large(stat) or not isinstance(adapter, Codex) or time.time() - stat.st_mtime >= QUIET_SECONDS:
+        return stat
+    return SimpleNamespace(st_size=stat.st_size + adapter.inherited_size(path, copies), st_mtime=stat.st_mtime)
 
 
 def compressed_from(previous, path, stamp):
@@ -108,18 +123,19 @@ def injection_max_age(config):
     return hours * 3600 if 0 < hours <= 24 * 365 * 100 else None
 
 
-def file_sha(path, chunk=1 << 20):
-    value = hashlib.sha256()
-    with open(str(path), "rb") as stream:
-        for block in iter(lambda: stream.read(chunk), b""):
-            value.update(block)
-    return value.hexdigest()
+def file_stat(path):
+    """The stat of a regular file, None for anything else, such as an adapter's identifier remote://1."""
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return st if stat_module.S_ISREG(st.st_mode) else None
 
 
 def present(target):
     """A native target exists, possibly where Codex moved it (see io.native_places). One the user
     archived is not written again."""
-    return any(path.is_file() for path in native_places(target))
+    return os.path.isfile(target) or any(path.is_file() for path in native_places(target))
 
 
 # The header lines of a context that name files in the state directory (see render.compact). The
@@ -167,11 +183,6 @@ def holds_import(path, item):
     return named == item["native_id"]
 
 
-def inbox_path(directory, destination, workspace):
-    """The pointer to the newest context handoff for a destination and workspace."""
-    return Path(directory) / "inbox" / identity(destination) / identity(normalized_workspace(workspace)) / "latest.json"
-
-
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 DEFAULT_MIN_FREE_GB = 5
 
@@ -208,6 +219,16 @@ class SyncSummary:
     revision: str
 
 
+def last_updated(session):
+    """session.updated of a session scan is done with. A full one compares the dates of all its
+    events for that: it keeps the result, for the order in scan and for the sync after it."""
+    if isinstance(session, SyncSummary):
+        return session.updated
+    if not hasattr(session, "last_updated"):
+        session.last_updated = session.updated  # transient, not a field
+    return session.last_updated
+
+
 class Engine:
     def __init__(self, adapters, directory, dry_run=False, config=None):
         self._delivered = {}
@@ -227,6 +248,15 @@ class Engine:
         self.parents = {}
         # Codex import targets and the digests written there (see compressed_original).
         self.written = None
+        # Codex endpoint: where the last scan found each rollout (see rollout_copies).
+        self.rollouts = {}
+        # Sources the last scan for a sync found nothing to hand off in: (key, path, stamp).
+        self.skips = []
+        # Per Codex endpoint, the current imports its syncs made or found complete (see imported).
+        self.codex_imports = {}
+        # While a sync runs: the normalized form of each workspace spelling, and the inbox pointer of
+        # each (destination, normalized workspace). None between syncs, when other processes write them.
+        self.spellings = self.pointers = None
 
     def close(self):
         self.store.close()
@@ -237,24 +267,34 @@ class Engine:
     def route_allowed(self, source, workspace, destination):
         routes = self.config.get("routes")
         return routes is None or any(r.get("from") == source and r.get("to") == destination
-            and (not r.get("project") or normalized_workspace(r["project"]) == normalized_workspace(workspace)) for r in routes)
+            and (not r.get("project") or self.normalized(r["project"]) == self.normalized(workspace)) for r in routes)
+
+    def normalized(self, workspace):
+        """normalized_workspace, which resolves each spelling once in a sync."""
+        if self.spellings is None or not isinstance(workspace, str):
+            return normalized_workspace(workspace)
+        if workspace not in self.spellings:
+            self.spellings[workspace] = normalized_workspace(workspace)
+        return self.spellings[workspace]
 
     def scan(self, project=None, harness=None, days=30, force=False, selector=None, defer=None, _summary_sources=None):
         """Sessions in scope, newest first. defer=(interval, fresh keys) leaves out large
         sources still being written that sync handled within the interval (see throttled);
         they are listed in self.deferred_sources as (endpoint, workspace, updated).
-        Automatic sync accepts summaries of unchanged sessions. _summary_sources
-        records the path and stamp of full sessions eligible for a summary."""
+        Automatic sync accepts summaries of unchanged sessions, and leaves out those only a host
+        program prompted. _summary_sources records the path and stamp of full sessions eligible
+        for a summary; self.skips collects the sources that held nothing to hand off."""
         result = []
+        self.skips = []
         use_summaries = _summary_sources is not None
         has_legacy_targets = use_summaries and self.store.db.execute("SELECT 1 FROM legacy_targets LIMIT 1").fetchone()
         self.deferred_sources = []
         since = time.time() - days * 86400 if days is not None else 0
         project_key = normalized_workspace(project) if project else None
-        spellings = {}
+        spellings = {} if self.spellings is None else self.spellings
 
         def normalize(value):
-            # Many sessions share a few workspaces; resolve each spelling once per scan.
+            # Many sessions share a few workspaces; resolve each spelling once per scan (or sync).
             if value not in spellings:
                 spellings[value] = normalized_workspace(value)
             return spellings[value]
@@ -298,39 +338,63 @@ class Engine:
                 continue
             refs, duplicates = self.unique_refs(refs)
             try:
-                # Parses depend on the parser version and on Antigravity's workspace caches.
-                extra = digest(json_bytes([PARSER_VERSION, adapter.options]))
-                cache_stamp = [p.stat().st_mtime_ns if p.is_file() else None
-                               for p in ((adapter.home / "cache/last_conversations.json", adapter.home / "cache/conversation_metadata.json",
-                                          adapter.home / "history.jsonl") if adapter.installation.harness == "agy" else ())]
+                # A parse depends on the parser version and the options the parser reads. The built-in
+                # ones read only workspace_map: the rest (homes, settings files) differs between a typed
+                # command and the automation, which would each re-read everything the other had parsed.
+                builtin = type(adapter) is BUILTINS.get(adapter.installation.harness)
+                extra = digest(json_bytes([PARSER_VERSION, {"workspace_map": adapter.options.get("workspace_map") or {}}
+                                           if builtin else adapter.options]))
+                workspaces = adapter.workspaces() if isinstance(adapter, Antigravity) else None
+                missing = self.store.missing_rollouts() if isinstance(adapter, Codex) else {}
+                refused = self.store.refusals() if builtin else {}
+                if isinstance(adapter, Codex):
+                    adapter.refused_bases = self.store.refused_bases(endpoint, extra)
+                    bases = dict(adapter.refused_bases)
+                self.rollouts.pop(endpoint, None)
+                copies = functools.partial(self.rollout_copies, endpoint)
+                if selector is None:
+                    listed = {source_key(adapter, ref) for ref in refs}
+                    prefix = "{}:{}:".format(adapter.installation.harness, adapter.installation.profile)
+                    for key in [key for key in missing if key.startswith(prefix) and key not in listed]:
+                        self.store.note_missing_rollout(key, "")  # the thread is gone
+                        del missing[key]
+                    for key in [key for key in refused if key.startswith(prefix) and key not in listed]:
+                        self.store.note_refusal(key)
             except OSError as exc:
                 self.errors.append("{}: {}".format(endpoint, exc))
                 continue
             except Exception as exc:  # a plugin's options need not serialize
                 self.errors.append("{}: {}: {}".format(endpoint, type(exc).__name__, exc))
                 continue
+            remembered = refs if use_summaries and builtin and not force else []
+            summaries, skips, bindings = self.store.sync_records(
+                {source_key(adapter, ref): "binding:{}:{}".format(endpoint, ref.native_id) for ref in remembered})
             for ref in refs:
                 try:
-                    path = Path(ref.path)
-                    # Not path.is_file(): before Python 3.9 it raises on Windows for an identifier such as remote://1.
-                    st = path.stat() if os.path.isfile(ref.path) else None
+                    st = file_stat(ref.path)
                     if st and st.st_mtime < since:
                         continue
-                    stamp = [st.st_mtime_ns, st.st_size, extra, cache_stamp] if st else None
+                    stamp = [st.st_mtime_ns, st.st_size, extra,
+                             [] if workspaces is None else [workspaces.get(ref.native_id, "")]] if st else None
                     key = source_key(adapter, ref)
-                    considered = self.throttled(key, st, defer[0]) if defer and key not in defer[1] else None
+                    if st and key in missing:
+                        stamp[3] = [missing[key], adapter.copies_state(copies().get(missing[key], []))]
+                    extent = whole(adapter, ref.path, st, copies)
+                    considered = self.throttled(key, extent, defer[0]) if defer and key not in defer[1] else None
                     if considered:
                         # Its conversation time (not the file's), so it competes for context slots like the rest.
                         self.deferred_sources.append((endpoint, considered[1], considered[2]))
                         continue
-                    absolute = str(path.absolute())
-                    summarize = (use_summaries and not force and st and not hot(st) and ref.native_id not in duplicates
-                                 and type(adapter) is BUILTINS.get(adapter.installation.harness))
-                    if summarize:
-                        row = self.store.sync_summary(key, absolute, stamp, endpoint, ref.native_id)
-                        if row and (not has_legacy_targets or self.store.legacy_import_target(absolute) is None):
-                            if not project_key or normalize(row["workspace"]) == project_key:
-                                result.append(SyncSummary(key, endpoint, absolute, stamp, *row))
+                    absolute = str(Path(ref.path).absolute())
+                    summarize = use_summaries and not force and st and not hot(extent) and ref.native_id not in duplicates and builtin
+                    if summarize and "binding:{}:{}".format(endpoint, ref.native_id) not in bindings:
+                        row = summaries.get(key)
+                        if (row and row[:2] == (absolute, json.dumps(stamp))
+                                and (not has_legacy_targets or self.store.legacy_import_target(absolute) is None)):
+                            if not project_key or normalize(row[2]) == project_key:
+                                result.append(SyncSummary(key, endpoint, absolute, stamp, *row[2:]))
+                            continue
+                        if not has_legacy_targets and skips.get(key) == (absolute, json.dumps([LINEAGE_VERSION, stamp])):
                             continue
                     hint = self.store.workspace_hint(key, absolute, stamp) if st and not force else None
                     known = hint
@@ -344,10 +408,15 @@ class Engine:
                             known = previous[2]
                     if project_key and known and normalize(known) != project_key:
                         continue
-                    cached = self.store.cached(key, str(path.absolute()), stamp) if st and not force else None
+                    cached = self.store.cached(key, absolute, stamp) if st and not force else None
                     if cached is None and st and not force and absolute.endswith(".jsonl.zst"):
                         # Codex compressed the rollout this tool had parsed (it keeps the mtime): same content.
                         cached = self.store.compressed_twin(key, absolute, stamp)
+                    known = refused.get(key) if cached is None and st and not force else None
+                    if known and known[:3] == [absolute, extra, st.st_ino] and (
+                            known[3:5] == [st.st_size, st.st_mtime_ns] or absolute.endswith(".jsonl") and st.st_size >= known[3]):
+                        # JSONL only grows. Reading it up to the limit again takes seconds, on every pass.
+                        raise SyncError(known[5])
                     try:
                         session = Session.from_dict(cached) if cached else self.read_ref(adapter, ref)
                     except SyncError:
@@ -355,18 +424,33 @@ class Engine:
                             raise
                         cached = None
                         session = self.read_ref(adapter, ref)
+                    if not cached and key in refused:
+                        self.store.note_refusal(key)
                     has_workspace = bool(session.workspace)
                     explicit_unknown = ref.native_id in adapter.options.get("workspace_map", {}) and not adapter.options["workspace_map"][ref.native_id]
                     if not explicit_unknown:
                         session.workspace = session.workspace or self.store.workspace(endpoint, ref.native_id)
                     if session.workspace:
                         session.issues = [issue for issue in session.issues if issue != WORKSPACE_UNKNOWN]
-                    if not cached and hot(st) and session.events:
+                    # Inherited history that cannot be read can come back while this file stays as it is.
+                    # From the next pass on the stamp holds the state of that history's files, taken
+                    # before the read; only then is the parse kept.
+                    gone = "" if cached or not st else getattr(session, "missing_rollout", "")
+                    unsettled = bool(gone) and gone != missing.get(key)
+                    if unsettled and not force:  # a forced read must not replace a complete parse
+                        self.store.note_missing_rollout(key, gone)
+                    elif st and not cached and not gone and key in missing:
+                        self.store.note_missing_rollout(key, "")
+                        stamp[3] = []
+                    if not cached and (hot(extent) and session.events or unsettled):
                         # Stale within seconds: keep only the workspace hint, not the full document.
                         self.store.remember_workspace(session, stamp)
                         self.store.db.commit()
                     elif not cached:
                         self.store.remember(session, stamp)
+                        # The transcript can name another session than its file does.
+                        summaries.pop(session.key, None)
+                        skips.pop(session.key, None)
                     elif hint != session.workspace:
                         self.store.remember_workspace(session, stamp)
                         self.store.db.commit()
@@ -378,7 +462,13 @@ class Engine:
                     if session and session.workspace and session.workspace != raw_session.workspace:
                         self.store.remember_workspace(session, stamp)
                         self.store.db.commit()
-                    if session is None or not session.events:
+                    if session is None or not session.events or use_summaries and HOST_STARTED in session.issues:
+                        # A context's lineage also depends on the ledger and on its context file.
+                        if (summarize and not has_legacy_targets and not unsettled and not raw_session.provenance.get("context")
+                                and raw_session.key == key and raw_session.source_path == absolute):
+                            self.skips.append((key, absolute, [LINEAGE_VERSION, stamp]))
+                        if defer and large(extent):
+                            self.considered(key)  # while it grows, reading it again costs as much as before
                         continue
                     if project_key and normalize(session.workspace) != project_key:
                         continue
@@ -390,11 +480,17 @@ class Engine:
                     result.append(session)
                     # These sessions can be reconstructed from the parse cache without
                     # consulting a workspace guess, a binding, or a parent archive.
-                    if (summarize and has_workspace and session is raw_session and session.key == key
+                    if (summarize and has_workspace and not unsettled and session is raw_session and session.key == key
                             and session.source_path == absolute and session.provenance.keys() <= {"user_title"}):
                         _summary_sources[id(session)] = (absolute, json.dumps(stamp))
                 except (SyncError, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+                    if builtin and isinstance(exc, FileNotFoundError) and not os.path.lexists(ref.path):
+                        continue  # deleted since it was listed, by its app or by a prune, or renamed
+                    if builtin and st and isinstance(exc, TranscriptTooLarge):
+                        self.store.note_refusal(key, [absolute, extra, st.st_ino, st.st_size, st.st_mtime_ns, str(exc)])
                     self.errors.append("{}: {}".format(ref.path, exc))
+            if isinstance(adapter, Codex) and adapter.refused_bases != bases:
+                self.store.save_refused_bases(endpoint, extra, adapter.refused_bases)
         keys = {s.key for s in result}
         # Imports have no source file to stat; their newest event dates them.
         for session in imports:
@@ -403,13 +499,13 @@ class Engine:
                     continue
                 if (session.key not in keys and wanted(session.key, session.native_id)
                         and (not harness or harness in (session.harness, session.endpoint))
-                        and (not project_key or normalized_workspace(session.workspace) == project_key)):
+                        and (not project_key or normalize(session.workspace) == project_key)):
                     # An imported snapshot's key names its content, so its revision can be memoized.
                     self.stamps[session.key] = ["import"]
                     result.append(session)
             except SyncError as exc:
                 self.errors.append("{}: {}".format(session.key, exc))
-        return sorted(result, key=lambda s: (instant(s.updated), s.key), reverse=True)
+        return sorted(result, key=lambda s: (instant(last_updated(s)), s.key), reverse=True)
 
     @staticmethod
     def read_ref(adapter, ref):
@@ -422,6 +518,12 @@ class Engine:
             if type(adapter) is BUILTINS.get(adapter.installation.harness):
                 raise
             raise SyncError("{}: {}".format(type(exc).__name__, exc))
+
+    def rollout_copies(self, endpoint):
+        """Codex.copies(), which walks every folder, at most once for a scan and what follows it."""
+        if endpoint not in self.rollouts:
+            self.rollouts[endpoint] = self.adapters[endpoint].copies()
+        return self.rollouts[endpoint]
 
     def compressed_original(self, ref):
         """The ref to read for a Codex rollout that exists both plain and compressed.
@@ -495,7 +597,8 @@ class Engine:
             session.provenance = dict(provenance, lineage_normalized=True)
         if not provenance.get("transfer_id") or provenance.get("legacy_import"):
             # Legacy generated targets have no v2 provenance. Registry ownership is authoritative.
-            row = self.store.legacy_import_target(session.source_path)
+            row = self.store.legacy_import_target(provenance.get("target") or session.source_path) or (
+                self.store.legacy_import_named(provenance["target"]) if provenance.get("target") else None)
             if row:
                 if session.source_sha == row["written_sha"]:
                     return None
@@ -505,9 +608,9 @@ class Engine:
                     session.provenance = dict(provenance, lineage_normalized=True)
                 session.parent = "legacy:" + row["source_path"]
                 session.issues.append("continued legacy import preserved as a separate branch")
-            elif provenance.get("legacy_import"):
+            elif provenance.get("legacy_import") and "target" not in provenance:
                 return None
-            return session
+            return session  # with a target, a thread with prompts of its own that continues an import
         transfer = self.store.transfer(provenance.get("transfer_id", ""))
         if provenance.get("context") and not transfer:
             # A quoted marker alone is not proof that ordinary messages were imported.
@@ -572,6 +675,8 @@ class Engine:
                 session.workspace = session.workspace or parent.workspace
                 if not user_titled:
                     session.title = parent.title  # a title the user set on the continuation stays
+            except UnsupportedArchive:
+                raise  # the history is all there, for a newer release: no shortened copy goes to every harness
             except (SyncError, OSError, ValueError):
                 session.issues.append("parent archive unavailable or invalid; keeping the continuation and its provenance")
         else:
@@ -677,7 +782,22 @@ class Engine:
         return identity(session.key, revision or session.revision, destination, "native" if native else "context", str(budget), note, "renderer-" + str(RENDER_VERSION))
 
     def inbox_path(self, destination, workspace):
-        return inbox_path(self.directory, destination, workspace)
+        """The pointer to the newest context handoff for a destination and workspace."""
+        return self.directory / "inbox" / identity(destination) / identity(self.normalized(workspace)) / "latest.json"
+
+    def pointer(self, destination, workspace):
+        """What that pointer holds, None when it cannot be read. A sync reads each one once: it holds the
+        lock every other writer takes, and apply forgets the one it writes."""
+        key = destination, self.normalized(workspace)
+        if self.pointers is not None and key in self.pointers:
+            return self.pointers[key]
+        try:
+            value = json.loads(self.inbox_path(destination, workspace).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            value = None
+        if self.pointers is not None:
+            self.pointers[key] = value
+        return value
 
     def complete(self, item):
         """Check artifact availability without re-rendering large conversations."""
@@ -690,7 +810,7 @@ class Engine:
         if item.get("target") and not present(item["target"]):
             return False
         try:
-            pointer = json.loads(self.inbox_path(item["destination"], item["workspace"]).read_text(encoding="utf-8-sig"))
+            pointer = self.pointer(item["destination"], item["workspace"])
             if pointer.get("id") == item.get("id") and not os.path.isfile(pointer["context"]):
                 return False  # written before the state directory moved
             return isinstance(pointer.get("updated"), str) and instant(pointer["updated"]) >= instant(item["updated"])
@@ -721,7 +841,7 @@ class Engine:
                 "context": str(folder / "context.md"), "workspace": resolved_workspace(session.workspace),
                 "updated": session.updated, "issues": issues, "state": "planned"}
         item.update(renderer_version=RENDER_VERSION, note=note)
-        if explicit:
+        if explicit or (self.store.transfer(transfer_id) or {}).get("explicit"):
             # Asked for by the user (handoff, open, sync --session): kept through the retention window.
             item["explicit"] = True
         serialization = {} if _serialization is None else _serialization
@@ -730,21 +850,21 @@ class Engine:
             serialization["identity"] = (session.key, revision)
         if "archive" not in serialization:
             data, blobs = archive_bytes(session)
-            if archive.is_file():
-                existing = archive.read_bytes()
-                if existing != data:
-                    # An archive in another format (or an earlier writer's) is kept when it holds this revision.
-                    try:
-                        stored = Session.from_dict(internalize(loads(existing), archive))
-                    except ValueError as exc:
-                        raise SyncError("corrupt archive {}: {}".format(archive, exc))
-                    if stored.revision != revision:
-                        raise SyncError("archive identity mismatch: " + str(archive))
-                    data, blobs = existing, {}
+            if archive.is_file() and not data.matches(archive):
+                # An archive in another format (or an earlier writer's) is kept when it holds this revision.
+                # The session has its images, so apply() writes again those whose files are lost or cut short.
+                try:
+                    stored = Session.from_dict(read_archive(archive, blobs)).revision
+                    named = references_from_file(archive)
+                except ValueError as exc:
+                    raise SyncError("corrupt archive {}: {}".format(archive, exc))
+                if stored != revision:
+                    raise SyncError("archive identity mismatch: " + str(archive))
+                data, blobs = Streamed(lambda: file_pieces(archive)), {name: blob for name, blob in blobs.items() if name in named}
             serialization["archive"] = data
             serialization["blobs"] = {str(blob_dir(archive) / name): blob for name, blob in blobs.items()}
         if "markdown" not in serialization:
-            serialization["markdown"] = markdown(session).encode("utf-8")
+            serialization["markdown"] = Streamed(lambda: utf8_pieces(markdown_parts(session)))
         readable = archive.with_suffix(".md")
         # Blobs come first, so an archive never names a blob that is not written yet.
         files = dict(serialization.get("blobs", {}))
@@ -845,7 +965,6 @@ class Engine:
                     expected = digest(Path(path).read_bytes())
             atomic_write(path, data, expected=expected)
         result = dict(item, state="complete")
-        self.store.save_transfer(result)
         pointer = self.inbox_path(item["destination"], item["workspace"])
         try:
             old = json.loads(pointer.read_text(encoding="utf-8-sig"))
@@ -856,7 +975,11 @@ class Engine:
         except SyncError:
             old_instant = instant("")
         if instant(item["updated"]) >= old_instant:
+            if self.pointers is not None:
+                self.pointers.pop((item["destination"], self.normalized(item["workspace"])), None)
             atomic_write(pointer, json_bytes(result), replace=True)
+        # Last: what was cut off before this is done again by the next sync.
+        self.store.save_transfer(result)
         return dict(result, continued=True) if continued else result
 
     def adopted(self, path, item):
@@ -872,7 +995,24 @@ class Engine:
         return dict(item, baseline_sha=event_fingerprint(events[:item["baseline_count"]]))
 
     def handoff(self, session, destination, **kwargs):
-        return self.apply(*self.plan(session, destination, **kwargs))
+        return self.imported(self.apply(*self.plan(session, destination, **kwargs)), True)
+
+    def imported(self, item, written):
+        """Remember a complete Codex import, which Codex does not list by itself (see codex_app)."""
+        adapter = self.adapters.get(item.get("destination"))
+        if (item.get("mode") == "native" and isinstance(item.get("native_id"), str) and adapter is not None
+                and adapter.installation.harness == "codex" and adapter.installation.executable):
+            imports, asked = self.codex_imports.setdefault(adapter.endpoint, {}), bool(item.get("explicit") or item.get("note"))
+            # A newer revision takes the place of an older one; a handoff the user asked for stands beside them.
+            key = item["native_id"] if asked else item["source_key"]
+            before = imports.get(key)
+            try:
+                updated = instant(item["updated"]).timestamp() if item.get("updated") else 0
+            except (ValueError, OverflowError):
+                updated = 0
+            imports[key] = {"id": item["native_id"], "source": item["source_key"], "updated": updated, "asked": asked,
+                            "written": written or bool(before and before["id"] == item["native_id"] and before["written"])}
+        return item
 
     def archived_earlier(self, source_key, destination, revision):
         """An import of this revision on this route, made by an earlier renderer, that the user
@@ -919,14 +1059,11 @@ class Engine:
         except (TypeError, ValueError, IndexError):
             return None
 
-    def considered(self, session, stat):
-        """Remember that sync handled this large session (see throttled)."""
-        try:
-            updated = instant(session.updated).timestamp() if session.updated else 0
-        except (SyncError, ValueError, OverflowError):
-            updated = 0
+    def considered(self, key, workspace="", updated=0):
+        """Remember that sync handled this large session (see throttled). Without a workspace it
+        does not count as any workspace's newest conversation."""
         self.store.db.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)",
-                              ("considered:" + session.key, json.dumps([time.time(), session.workspace, updated])))
+                              ("considered:" + key, json.dumps([time.time(), workspace, updated])))
         self.store.db.commit()
 
     def revision_of(self, session):
@@ -965,6 +1102,13 @@ class Engine:
     def sync(self, source=None, destination=None, project=None, days=30, budget=DEFAULT_BUDGET, fresh=None):
         """Hand off every in-scope session. fresh: keys of sessions a hook just reported,
         which are never deferred as still being written."""
+        self.spellings, self.pointers = {}, {}
+        try:
+            return self.sync_pass(source, destination, project, days, budget, fresh)
+        finally:
+            self.spellings = self.pointers = None
+
+    def sync_pass(self, source, destination, project, days, budget, fresh):
         if source and not any(source in (key, adapter.installation.harness) for key, adapter in self.adapters.items()):
             raise SyncError("unknown source: " + source)
         fresh = set(fresh or ())
@@ -985,7 +1129,7 @@ class Engine:
         context_seen, held = set(), {}
         for endpoint, workspace, written in self.deferred_sources:
             try:
-                workspace_key = normalized_workspace(workspace) if workspace else None
+                workspace_key = self.normalized(workspace) if workspace else None
             except SyncError:
                 workspace_key = None
             for target in targets:
@@ -1013,11 +1157,12 @@ class Engine:
                     stat = Path(session.source_path).stat()
                 except OSError:
                     stat = None
-                large_stat = stat if large(stat) else None
+                large_stat = stat if large(whole(self.adapters.get(source_endpoint), session.source_path, stat,
+                                                functools.partial(self.rollout_copies, source_endpoint))) else None
             try:
                 revision = session.revision if summarized else self.revision_of(session)
-                workspace_key = normalized_workspace(session.workspace)
-                updated_text = session.updated
+                workspace_key = self.normalized(session.workspace)
+                updated_text = last_updated(session)
                 updated = instant(updated_text).timestamp() if updated_text else 0
             except (SyncError, ValueError, OverflowError) as exc:
                 self.errors.append("{}: {}".format(session.key, exc))
@@ -1042,28 +1187,31 @@ class Engine:
                     # A context destination gets what its start hook injects (sized to its hook output).
                     route_budget = budget if target.native_import else injection_budget(target, budget)
                     transfer_id = self.transfer_id(session, target.endpoint, target.native_import, route_budget, revision=revision)
-                    stored = self.store.transfer(transfer_id)
+                    stored, newest = self.store.route_transfer(transfer_id, session.key, target.endpoint)
                     if self.complete(stored):
-                        top = self.store.previous(session.key, target.endpoint)
+                        top = None if newest else self.store.previous(session.key, target.endpoint)
                         if not self.dry_run and top and top.get("source_revision") != revision:
                             # The source returned to this revision: its transfer is the route's
                             # newest again (prune keeps the newest, so it must not lose that place).
                             self.store.save_transfer(stored)
+                        self.imported(stored, False)
                         continue
                     if target.native_import and self.archived_earlier(session.key, target.endpoint, revision):
                         continue
                     if full_session is None:
                         full_session = self.load_sync_summary(session)
-                    results.append(self.apply(*self.plan(full_session, target.endpoint, budget=route_budget,
-                                                         _revision=revision, _serialization=serialization)))
+                    results.append(self.imported(self.apply(*self.plan(
+                        full_session, target.endpoint, budget=route_budget, _revision=revision, _serialization=serialization)), True))
                 except (OSError, SyncError, ValueError) as exc:
                     self.errors.append("{} -> {}: {}".format(session.key, target.endpoint, exc))
                     failed = True
             if large_stat is not None and not failed and not destination:
                 # Handled for every destination: not again (except by its own hook) until the interval passes.
-                self.considered(session, large_stat)
+                self.considered(session.key, session.workspace, updated)
         if summaries:
             self.store.save_sync_summaries(summaries)
+        if self.skips:
+            self.store.save_sync_skips(self.skips)
         return results
 
     def incoming(self, destination, project, exclude_session=None, budget=None):
@@ -1080,7 +1228,7 @@ class Engine:
         finally:
             for adapter in external:
                 adapter.deadline = None
-        sessions = [s for s in scanned if not (s.native_id == exclude_session and
+        sessions = [s for s in scanned if HOST_STARTED not in s.issues and not (s.native_id == exclude_session and
                     s.endpoint == destination) and (s.endpoint == destination or self.allowed(s, destination))]
         if sessions and sessions[0].endpoint == destination:
             return None

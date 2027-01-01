@@ -24,7 +24,7 @@ from agent_session_sync import prune as prune_module
 from agent_session_sync.adapters import FileAdapter, SessionRef
 from agent_session_sync.discovery import Installation
 from agent_session_sync.io import SyncError, digest, json_bytes, read_records, resolved_workspace
-from agent_session_sync.model import MARKER, Event, Session
+from agent_session_sync.model import MARKER, Event, Session, json_parts
 from agent_session_sync.prune import prune
 from agent_session_sync.render import compact
 from agent_session_sync.store import add_pending, has_pending, single_flight, take_pending
@@ -490,7 +490,7 @@ class LargeTranscripts(Workspace):
                                           "branch": session.branch, "parent": session.parent, "issues": session.issues,
                                           "events": [asdict(e) for e in session.events]}))
             self.assertEqual(session.revision, original)
-            self.assertEqual(json.dumps(session.document()), json.dumps(session.to_dict()))
+            self.assertEqual("".join(json_parts(session)), json.dumps(session.to_dict()))
 
 
 class ParentArchiveVerifiedOnce(Workspace):

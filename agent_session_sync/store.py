@@ -10,8 +10,8 @@ import zlib
 from contextlib import contextmanager
 from pathlib import Path
 
-from .io import SyncError, atomic_write, loads, normalized_workspace, zstd_content_size
-from .model import Session, imported_snapshot
+from .io import SyncError, atomic_write, loads, normalized_workspace, scrub, utf8_pieces, zstd_content_size
+from .model import Session, imported_snapshot, json_parts
 
 APPLICATION_ID = 0x41535359
 BACKUP_BUSY_TIMEOUT = 5.0
@@ -20,14 +20,23 @@ BACKUP_BUSY_TIMEOUT = 5.0
 INDEX_VERSION = 3
 COMPRESS_OVER = 4096
 COMPRESSED = b"z1:"
+# SQLite before 3.32 accepts at most 999 values in one statement.
+KEYS_PER_QUERY = 500
 
 
-def encode_document(text):
-    """A sessions.document value: plain JSON text, or z1:-prefixed zlib when larger than COMPRESS_OVER."""
-    data = text.encode("utf-8")
+def encode_document(strings):
+    """A sessions.document value from the strings its JSON text consists of: that text, or z1:-prefixed
+    zlib when larger than COMPRESS_OVER, compressed as it is made."""
+    pieces = utf8_pieces(strings)
+    data = next(pieces)
     if len(data) <= COMPRESS_OVER:
-        return text
-    return sqlite3.Binary(COMPRESSED + zlib.compress(data, 6))
+        return data.decode("utf-8")  # a first piece this short is the whole text
+    compressor, value = zlib.compressobj(6), bytearray(COMPRESSED)
+    while data:
+        value += compressor.compress(data)
+        data = next(pieces, b"")
+    value += compressor.flush()
+    return sqlite3.Binary(value)
 
 
 def decode_document(value):
@@ -68,8 +77,9 @@ class Busy(SyncError):
 
 
 @contextmanager
-def single_flight(directory, dry_run=False, wait=0):
-    """The state directory's sync mutex, waiting up to `wait` seconds for it."""
+def single_flight(directory, dry_run=False, wait=0, waiting=None):
+    """The state directory's sync mutex, waiting up to `wait` seconds for it.
+    waiting: called once when that takes longer than a moment."""
     if dry_run:
         yield
         return
@@ -89,14 +99,17 @@ def single_flight(directory, dry_run=False, wait=0):
             import fcntl
             def attempt():
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        deadline = time.monotonic() + wait
+        started = time.monotonic()
         while True:
             try:
                 attempt()
                 break
             except OSError:
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= started + wait:
                     raise Busy("another sync is already running")
+                if waiting and time.monotonic() >= started + 2:
+                    waiting()
+                    waiting = None
                 time.sleep(0.1)
         yield
     finally:
@@ -197,6 +210,26 @@ def has_takeable(directory):
     return False
 
 
+def located(item, root):
+    """A ledger entry with its archive and context paths in the state directory root (which ends
+    with a separator).
+
+    Rows record absolute paths. A state directory that was moved, or is reached through a
+    symlink, still holds the same files under archives/<conversation>/ and handoffs/<transfer>/.
+    """
+    if not isinstance(item, dict):
+        return item
+    moved = {}
+    for field, folder in (("archive", "archives"), ("context", "handoffs")):
+        value = item.get(field)
+        if not isinstance(value, str) or value.startswith(root):
+            continue
+        parts = Path(value).parts
+        if len(parts) > 3 and parts[-3] == folder:
+            moved[field] = str(Path(root).joinpath(*parts[-3:]))
+    return dict(item, **moved) if moved else item
+
+
 class Store:
     def __init__(self, directory, dry_run=False):
         self.directory = Path(directory)
@@ -216,6 +249,10 @@ class Store:
                 os.close(descriptor)
             self.db = sqlite3.connect(str(path))
         try:
+            # Hands write_session's document to its INSERT. SQLite would keep a copy of a bound
+            # parameter for as long as the statement is cached, beside those it makes to write the row.
+            self.documents = []
+            self.db.create_function("next_document", 0, self.documents.pop)
             if dry_run and path.exists():
                 self.copy_snapshot(path)
             self.db.row_factory = sqlite3.Row
@@ -274,6 +311,13 @@ class Store:
             CREATE TABLE IF NOT EXISTS sync_summaries (
                 key TEXT PRIMARY KEY, source_path TEXT NOT NULL, stat TEXT NOT NULL,
                 workspace TEXT NOT NULL, updated TEXT NOT NULL, revision TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS sync_skips (key TEXT PRIMARY KEY, source_path TEXT NOT NULL, stat TEXT NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS invalidate_sync_skip_on_insert AFTER INSERT ON sessions
+                BEGIN DELETE FROM sync_skips WHERE key=NEW.key; END;
+            CREATE TRIGGER IF NOT EXISTS invalidate_sync_skip_on_update AFTER UPDATE ON sessions
+                BEGIN DELETE FROM sync_skips WHERE key=OLD.key; END;
+            CREATE TRIGGER IF NOT EXISTS invalidate_sync_skip_on_delete AFTER DELETE ON sessions
+                BEGIN DELETE FROM sync_skips WHERE key=OLD.key; END;
             CREATE TRIGGER IF NOT EXISTS invalidate_sync_summary_on_insert AFTER INSERT ON sessions
                 BEGIN DELETE FROM sync_summaries WHERE key=NEW.key; END;
             CREATE TRIGGER IF NOT EXISTS invalidate_sync_summary_on_update AFTER UPDATE ON sessions
@@ -361,16 +405,32 @@ class Store:
                 pass
         return None
 
-    def sync_summary(self, key, path, stat, endpoint, native_id):
-        return self.db.execute("""
-            SELECT workspace, updated, revision FROM sync_summaries
-            WHERE key=? AND source_path=? AND stat=?
-            AND NOT EXISTS (SELECT 1 FROM metadata WHERE key=?)
-            """, (key, path, json.dumps(stat), "binding:{}:{}".format(endpoint, native_id))).fetchone()
+    def sync_records(self, sources):
+        """What automatic sync remembers of these sources, {key: metadata key of its binding}, read many at
+        a time rather than by a query for each: the summaries {key: (path, stamp, workspace, updated, revision)},
+        the skips (see Engine.scan) {key: (path, stamp)}, and those bindings that exist, which overrule both.
+        Storing a parse deletes the summary and the skip of its key: a caller that does so drops them here too."""
+        summaries, skips, bindings = {}, {}, set()
+        # Never the whole tables: rows of conversations that are gone can stay for good (see prune.forget_missing).
+        # SQLite refuses a name that is not valid Unicode; scrubbed, it finds nothing instead of failing the others.
+        keys, names = scrub(list(sources)), scrub(list(sources.values()))
+        for start in range(0, len(keys), KEYS_PER_QUERY):
+            part, bound = keys[start:start + KEYS_PER_QUERY], names[start:start + KEYS_PER_QUERY]
+            listed = " WHERE key IN ({})".format(",".join("?" * len(part)))
+            summaries.update((row[0], tuple(row)[1:]) for row in self.db.execute(
+                "SELECT key, source_path, stat, workspace, updated, revision FROM sync_summaries" + listed, part))
+            skips.update((row[0], tuple(row)[1:]) for row in self.db.execute("SELECT key, source_path, stat FROM sync_skips" + listed, part))
+            bindings.update(row[0] for row in self.db.execute("SELECT key FROM metadata" + listed, bound))
+        return summaries, skips, bindings
 
     def save_sync_summaries(self, rows):
         with self.db:
             self.db.executemany("INSERT OR REPLACE INTO sync_summaries VALUES (?, ?, ?, ?, ?, ?)", rows)
+
+    def save_sync_skips(self, rows):
+        with self.db:
+            self.db.executemany("INSERT OR REPLACE INTO sync_skips VALUES (?, ?, ?)",
+                                [(key, path, json.dumps(stat)) for key, path, stat in rows])
 
     def forget_sync_summary(self, key):
         with self.db:
@@ -379,7 +439,8 @@ class Store:
     def compressed_twin(self, key, path, stat):
         """The cached parse of the plain rollout Codex compressed into path (same mtime, same
         parser inputs), moved to path; None when there is none."""
-        row = self.db.execute("SELECT source_path, stat, document FROM sessions WHERE key=?", (key,)).fetchone()
+        # The document can be many megabytes: it is only loaded once everything else matches.
+        row = self.db.execute("SELECT source_path, stat FROM sessions WHERE key=?", (key,)).fetchone()
         if not row or row[0] != plain_path(path):
             return None
         try:
@@ -392,15 +453,17 @@ class Store:
         # also be exactly as long as the plain file that was parsed.
         if type(old[1]) is not int or zstd_content_size(path) != old[1]:
             return None
+        document = self.db.execute("SELECT document FROM sessions WHERE key=? AND source_path=? AND stat=?",
+                                   (key, row[0], row[1])).fetchone()
         try:
-            value = load_document(row[2])
+            value = load_document(document[0]) if document else None
         except ValueError:
             return None
         if not isinstance(value, dict):
             return None
         value = dict(value, source_path=path)
         self.db.execute("UPDATE sessions SET source_path=?, stat=?, document=? WHERE key=?",
-                        (path, json.dumps(stat), encode_document(json.dumps(value)), key))
+                        (path, json.dumps(stat), encode_document([json.dumps(value)]), key))
         self.db.commit()
         return value
 
@@ -429,8 +492,10 @@ class Store:
 
     def write_session(self, session, stat, imported):
         session.validate()
-        self.db.execute("INSERT OR REPLACE INTO sessions (key, source_path, stat, document, imported, lineage) VALUES (?, ?, ?, ?, ?, ?)",
-                        (session.key, session.source_path, json.dumps(stat), encode_document(json.dumps(session.document())), int(imported),
+        self.documents[:] = [encode_document(json_parts(session))]
+        self.db.execute("INSERT OR REPLACE INTO sessions (key, source_path, stat, document, imported, lineage) "
+                        "VALUES (?, ?, ?, next_document(), ?, ?)",
+                        (session.key, session.source_path, json.dumps(stat), int(imported),
                          lineage_summary(session.provenance, len(session.events))))
         self.remember_workspace(session, stat)
 
@@ -457,7 +522,7 @@ class Store:
                 row = self.db.execute("SELECT document FROM sessions WHERE key=?", (key,)).fetchone()
                 if row is None or not isinstance(row[0], str):
                     continue
-                encoded = encode_document(row[0])
+                encoded = encode_document([row[0]])
                 if not isinstance(encoded, str):
                     self.db.execute("UPDATE sessions SET document=? WHERE key=?", (encoded, key))
                     rewritten += 1
@@ -467,26 +532,18 @@ class Store:
         return {"index_rows_compressed": rewritten, "index_bytes_before": before, "index_bytes_after": after}
 
     def located(self, item):
-        """A ledger entry with its archive and context paths in this state directory.
-
-        Rows record absolute paths. A state directory that was moved, or is reached through a
-        symlink, still holds the same files under archives/<conversation>/ and handoffs/<transfer>/.
-        """
-        if not isinstance(item, dict):
-            return item
-        moved = {}
-        for field, folder in (("archive", "archives"), ("context", "handoffs")):
-            value = item.get(field)
-            if not isinstance(value, str) or value.startswith(self.root):
-                continue
-            parts = Path(value).parts
-            if len(parts) > 3 and parts[-3] == folder:
-                moved[field] = str(Path(self.root).joinpath(*parts[-3:]))
-        return dict(item, **moved) if moved else item
+        return located(item, self.root)
 
     def transfer(self, transfer_id):
         row = self.db.execute("SELECT document FROM transfers WHERE id=?", (transfer_id,)).fetchone()
         return self.located(loads(row[0])) if row else None
+
+    def route_transfer(self, transfer_id, source_key, destination):
+        """(the transfer or None, whether it is the one previous() finds for this route)."""
+        row = self.db.execute("""
+            SELECT document, rowid=(SELECT max(rowid) FROM transfers WHERE source_key=? AND destination=?)
+            FROM transfers WHERE id=?""", (source_key, destination, transfer_id)).fetchone()
+        return (self.located(loads(row[0])), bool(row[1])) if row else (None, False)
 
     def previous(self, source_key, destination):
         row = self.db.execute("SELECT document FROM transfers WHERE source_key=? AND destination=? ORDER BY rowid DESC LIMIT 1",
@@ -520,6 +577,44 @@ class Store:
                     continue
         matches = self._legacy_target_aliases.get(normalized_workspace(path), [])
         return matches[0] if len(matches) == 1 else None
+
+    def legacy_import_named(self, path):
+        """The registered target with this file name: Codex keeps it when it archives a rollout elsewhere."""
+        rows = [row for row in self.db.execute("SELECT * FROM legacy_targets")
+                if os.path.basename(plain_path(row["target"])) == os.path.basename(plain_path(path))]
+        return rows[0] if len(rows) == 1 else None
+
+    def missing_rollouts(self):
+        """Source key: the rollout its history continues that could not be read (see Engine.scan)."""
+        return {key[len("missing:"):]: rollout for key, rollout in self.db.execute(
+            "SELECT key, value FROM metadata WHERE key >= 'missing:' AND key < 'missing;'")}
+
+    def note_missing_rollout(self, key, rollout):
+        with self.db:
+            self.db.execute("DELETE FROM metadata WHERE key=?", ("missing:" + key,))
+            if rollout:
+                self.db.execute("INSERT INTO metadata VALUES (?, ?)", ("missing:" + key, rollout))
+
+    def refusals(self):
+        """{source key: [path, parser inputs, inode, size, mtime, error]} of the transcripts that were too large to read."""
+        rows = self.db.execute("SELECT key, value FROM metadata WHERE key >= 'oversized:' AND key < 'oversized;'")
+        return {key[len("oversized:"):]: json.loads(value) for key, value in rows}
+
+    def note_refusal(self, key, value=None):
+        with self.db:
+            self.db.execute("DELETE FROM metadata WHERE key=?", ("oversized:" + key,))
+            if value:
+                self.db.execute("INSERT INTO metadata VALUES (?, ?)", ("oversized:" + key, json.dumps(value)))
+
+    def refused_bases(self, endpoint, inputs):
+        """What Codex.refused_bases was at the last scan with these parser inputs."""
+        row = self.db.execute("SELECT value FROM metadata WHERE key=?", ("oversized-bases:" + endpoint,)).fetchone()
+        known = json.loads(row[0]) if row else [inputs, {}]
+        return known[1] if known[0] == inputs else {}
+
+    def save_refused_bases(self, endpoint, inputs, bases):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)", ("oversized-bases:" + endpoint, json.dumps([inputs, bases])))
 
     def notify_workspace(self, harness, session_id, workspace):
         self.db.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)",

@@ -8,7 +8,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .io import SyncError, atomic_write, digest, json_bytes, resolved_workspace
+from .io import SyncError, atomic_write, digest, find_program, json_bytes, resolved_workspace
 
 NAMES = ("codex", "claude", "muse", "agy", "copilot")
 CACHE_TTL = 86400
@@ -111,8 +111,9 @@ def validate_config(result):
                 or any(not isinstance(k, str) or not isinstance(v, str) for k, v in value["workspace_map"].items())):
             raise SyncError(label + ".workspace_map must map session IDs to workspace strings")
 
-    if "auto_handoff" in result and not isinstance(result["auto_handoff"], bool):
-        raise SyncError("auto_handoff must be a boolean")
+    for name in ("auto_handoff", "auto_update"):
+        if name in result and not isinstance(result[name], bool):
+            raise SyncError(name + " must be a boolean")
     for group in ("harnesses", "adapters"):
         for name, value in result.get(group, {}).items():
             options(value, group + "." + name)
@@ -183,10 +184,12 @@ def executable_candidates(name, platform=None, environ=None, home=None):
 
 
 def find_executable(name, explicit=None):
+    # On Windows shutil.which looks in the current directory, often a cloned project, before PATH.
+    which = find_program if os.name == "nt" else shutil.which
     if explicit:
-        found = shutil.which(str(explicit))
+        found = (shutil.which if os.path.dirname(str(explicit)) else which)(str(explicit))
         return str(Path(found).absolute()) if found else None
-    found = shutil.which(name)
+    found = which(name)
     if found:
         return str(Path(found).absolute())
     for candidate in executable_candidates(name):

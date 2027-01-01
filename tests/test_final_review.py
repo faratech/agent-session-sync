@@ -54,7 +54,7 @@ class FinalReviewTests(Workspace):
     def test_sync_serializes_source_once_and_shares_readable_transcripts(self):
         import agent_session_sync.engine as module
         engine = self.engine()
-        with mock.patch.object(module, "markdown", wraps=module.markdown) as render:
+        with mock.patch.object(module, "markdown_parts", wraps=module.markdown_parts) as render:
             results = engine.sync(source="muse", days=None)
         self.assertEqual(len(results), 4)
         self.assertEqual(render.call_count, 1)

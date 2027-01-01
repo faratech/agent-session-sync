@@ -1,11 +1,14 @@
 """Regressions for the seventh adversarial review round."""
 import isolation  # noqa: F401  (first: keeps tests off the real state and config)
 import contextlib
+import io
 import json
 import os
 import shutil
 import sqlite3
+import sys
 import time
+import types
 import unittest
 from argparse import Namespace
 from pathlib import Path
@@ -13,10 +16,11 @@ from unittest import mock
 
 from test_sync import IDS, Workspace
 from test_review_round import CliWorkspace, settle
-from test_review_round2 import compress
+from test_review_round2 import compress, zstd_compress
 from test_review_round6 import grow_codex, strip_provenance
 from agent_session_sync import cli
 from agent_session_sync import engine as engine_module
+from agent_session_sync import io as io_module
 from agent_session_sync.discovery import validate_config
 from agent_session_sync.io import SyncError, read_records
 from agent_session_sync.prune import unchanged
@@ -162,66 +166,31 @@ class ForksAndSideChats(Workspace):
         fork.write_text(json.dumps({"type": "session_meta", "payload": {
             "id": fork_id, "history_base": {"thread_id": self.native_id}}}) + "\n", encoding="utf-8")
         self.assertTrue(self.used())
-
-    def test_a_compressed_fork_keeps_its_parent(self):
-        fork_id = "01a1de7d-cade-79fc-92c2-000000000003"
-        fork = self.rollout.with_name("rollout-2026-11-20T11-00-00-" + fork_id + ".jsonl.zst")
-        payload = (json.dumps({"type": "session_meta", "payload": {
-            "id": fork_id, "history_base": {"thread_id": self.native_id}}}) + "\n").encode("utf-8")
-        fork.write_bytes(b"fake-zst")
-        with mock.patch.object(cli, "_first_zstd_line", return_value=payload) as reader:
-            self.assertTrue(self.used())
-        reader.assert_called_once_with(fork)
-
-    def test_an_unreadable_compressed_rollout_keeps_every_parent(self):
-        fork_id = "01a1de7d-cade-79fc-92c2-000000000004"
-        fork = self.rollout.with_name("rollout-2026-11-20T11-00-00-" + fork_id + ".jsonl.zst")
-        fork.write_bytes(b"not valid zstd")
-        self.assertIsNone(cli.codex_references(self.home.resolve()))
+        compressed = compress(fork)  # as Codex does once the fork is cold
         self.assertTrue(self.used())
-
-    def test_an_unrelated_compressed_rollout_still_allows_delete(self):
-        other_id = "01a1de7d-cade-79fc-92c2-000000000005"
-        other = self.rollout.with_name("rollout-2026-11-20T11-00-00-" + other_id + ".jsonl.zst")
-        payload = (json.dumps({"type": "session_meta", "payload": {"id": other_id}}) + "\n").encode("utf-8")
-        other.write_bytes(b"fake-zst")
-        with mock.patch.object(cli, "_first_zstd_line", return_value=payload):
-            self.assertFalse(self.used())
+        with mock.patch.object(io_module, "read_zstd_head", return_value=None):  # only the zstd command
+            self.assertTrue(self.used())
+        compressed.write_bytes(b"damaged")  # lost to Codex too: it holds nothing back
+        self.assertFalse(self.used())
+        with mock.patch.object(cli, "zstd_first_line", side_effect=SyncError("no zstd decoder")), \
+                mock.patch.object(cli, "zstd_available", return_value=False):  # nobody can tell
+            self.assertTrue(self.used())
 
     def test_a_compressed_fork_split_across_frames_keeps_its_parent(self):
-        import sys
-        import types
+        """A rollout can be several zstd frames, and the first can end within the first record."""
         fork_id = "01a1de7d-cade-79fc-92c2-000000000006"
         fork = self.rollout.with_name("rollout-2026-11-20T11-00-00-" + fork_id + ".jsonl.zst")
-        part1 = ('{"type":"session_meta","payload":{"id":"' + fork_id + '",').encode("utf-8")
-        part2 = ('"history_base":{"thread_id":"' + self.native_id + '"}}}\n').encode("utf-8")
-        fork.write_bytes(part1 + b"|" + part2)
+        record = (json.dumps({"type": "session_meta", "payload": {"id": fork_id, "history_base": {"thread_id": self.native_id}}}) + "\n").encode("utf-8")
+        cut = record.index(b"history_base")
 
-        class FakeDecoder:
-            def __init__(self):
-                self.eof = False
-                self.unused_data = b""
-
-            def decompress(self, block):
-                if b"|" in block:
-                    head, tail = block.split(b"|", 1)
-                    self.eof = True
-                    self.unused_data = tail
-                    return head
-                self.eof = True
-                self.unused_data = b""
-                return block
-
-        class FakeDecompressor:
-            def decompressobj(self):
-                return FakeDecoder()
-
-        fake_zstandard = types.SimpleNamespace(
-            ZstdDecompressor=FakeDecompressor,
-            ZstdError=RuntimeError,
-        )
-        with mock.patch.dict(sys.modules, {"compression": None, "compression.zstd": None, "zstandard": fake_zstandard}):
+        def stream_reader(stream, read_across_frames=False):  # the zstandard package stops after a frame unless told otherwise
+            return io.BytesIO(record if read_across_frames else record[:cut])
+        package = types.SimpleNamespace(ZstdError=RuntimeError, ZstdDecompressor=lambda: types.SimpleNamespace(stream_reader=stream_reader))
+        fork.write_bytes(b"two frames")
+        with mock.patch.dict(sys.modules, {"compression": None, "compression.zstd": None, "zstandard": package}):
             self.assertTrue(self.used())
+        fork.write_bytes(zstd_compress(record[:cut]) + zstd_compress(record[cut:]))
+        self.assertTrue(self.used())  # with the decoder there is
 
 
 class TornRecoveryChargesRealWork(Workspace):

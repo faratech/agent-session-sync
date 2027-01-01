@@ -88,25 +88,55 @@ to stderr and keep stdout available for the CLI's JSON and hook protocols.
 Fixtures are invented; no user transcripts are committed. Codex/Claude retain
 the v1 utility's supported event families, adding strict JSONL parsing and Claude
 parent-chain selection. Record shapes handled beyond those families, each with a
-regression test in `tests/test_issue_regressions.py`:
+regression test in `tests/test_issue_regressions.py` or `tests/test_parser_records.py`:
 
 - Codex: prompts from `event_msg` `user_message` or `item_completed` `UserMessage`
-  items; empty rollouts are not sessions yet.
+  items; empty rollouts are not sessions yet. A forked thread, or one reverted to an
+  earlier prompt, writes a rollout with only its own records: `history_base` in its
+  `session_meta` names the rollout it continues (by rollout id, the last id in a file
+  name) and the offset, in decoded bytes, where the inherited part ends. Those records are
+  read first, along the whole chain, from `sessions/` or `archived_sessions/`. Without them
+  the session keeps its own turns and an issue starting with `inherited history`. A
+  reverted thread keeps its id and its older rollouts
+  (`rollout-<time>-<thread>_<rollout>.jsonl` is the next one); only the newest is a session.
+  `<image ...>`/`</image>` and `<audio ...>`/`</audio>` text blocks beside an attached
+  image or audio clip are labels Codex adds, not part of the prompt. An image keeps its data;
+  inline audio is only noted as an attachment. `thread_rolled_back` (older releases)
+  removes the last `num_turns` typed prompts and what followed them.
 - Claude Code: `compact_boundary` records are crossed through `logicalParentUuid`,
   or the last conversation record before the boundary, and bridged
   `isCompactSummary` records are dropped; parallel tool calls and results and
   `/goal` side branches hang off the active chain; mid-turn prompts are
-  `queued_command` attachments (`origin.kind == "human"`, or `Goal set:`
-  auto-continuations); `<command-args>` of slash commands, including
-  `system`/`local_command` records, are user text; `origin.kind ==
-  "task-notification"` turns are skipped; `custom-title`, then `ai-title`, names
-  the session.
-- Muse: an accepted intent links to its run by `intent_id`; `[Pasted Content N
+  `queued_command` attachments (`origin.kind == "human"`, no origin at all with
+  `commandMode == "prompt"` as SDK hosts write them, or `Goal set:`
+  auto-continuations), whose prompt is a string or a list of text and image
+  blocks; `<command-args>` of slash commands, including
+  `system`/`local_command` records, are user text, and a skill or custom command
+  (recorded with `<command-message>` first) is kept by name without them;
+  `<bash-input>`, `<bash-stdout>` and `<bash-stderr>` records of the `!` shell
+  mode are a tool call and its result; `origin.kind ==
+  "task-notification"` turns, `isApiErrorMessage` records and the `[Request
+  interrupted by user]` markers are skipped; `custom-title`, then `ai-title`, names
+  the session. A session without any user prompt whose hidden prompt came from a
+  host program (`isMeta` with `origin.kind == "unclassified"`, or `turnOrigin ==
+  "host_synthetic"`) carries the `HOST_STARTED` issue.
+- Muse: an accepted intent links to its run by `intent_id`, and is the user's
+  prompt when that run started with an empty one; prompts of runs retracted with
+  `no_output_interrupt_restore` were taken back and are skipped; `[Pasted Content N
   chars]` display text is replaced by the run's started prompt; `goal_run_binding`
   continuations and nudges are harness turns, and the `goal_control` objective is
   the user's `/goal`; tool-task `output` events are not assistant replies.
 - Antigravity: workspaces come from `history.jsonl`,
-  `cache/conversation_metadata.json`, and `cache/last_conversations.json`.
+  `cache/conversation_metadata.json`, and `cache/last_conversations.json`;
+  conversations named by `brain/*/.system_generated/subagents/<id>.json` are
+  subagents, not sessions; the partial output of a background command (a
+  `RUNNING` tool step) and `SYSTEM_MESSAGE` steps with a `sender=` (task results,
+  subagent reports) are tool results, other system messages are skipped.
+- Copilot: `session.resume`, like `session.start`, names the workspace and branch
+  (`session.context_changed` does not move a session); `user.message` events with
+  `isAutopilotContinuation`, or a `source` of `system`, `skill-*`,
+  `instruction-discovery*` or `*-continuation`, are skipped, and those of
+  `agent-*` too once the session has a user turn.
 - All JSONL: a record torn by an interleaved writer, or cut short by a crash
   before the writer continued (including NUL padding), is dropped with a session
   issue; lone UTF-16 surrogates are replaced with U+FFFD.

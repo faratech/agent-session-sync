@@ -4,6 +4,7 @@ import contextlib
 import io
 import os
 import tempfile
+import types
 import unittest
 from argparse import Namespace
 from pathlib import Path
@@ -125,6 +126,29 @@ class SweepMemoryTests(unittest.TestCase):
         self.assertNotIn("archive.md", bundle)
         if symlinks:
             self.assertNotIn("broken.md", bundle)
+
+    @unittest.skipIf(os.name == "nt", "Windows keeps the home directory as written")
+    def test_home_project_is_named_after_the_resolved_home_directory(self):
+        real = self.base.resolve() / "volume/me"
+        real.mkdir(parents=True)
+        link = self.base / "home"
+        link.symlink_to(real, target_is_directory=True)
+        summary = Path(memory.CODEX_SUMMARY)
+        summary.parent.mkdir(parents=True, exist_ok=True)
+        summary.write_text("A codex note.\n", encoding="utf-8")
+        self.note("a.md", "A user memory note.\n")
+        with mock.patch.dict(os.environ, {"HOME": str(link)}):
+            status, _, err = self.run_main(self.memory_args[:-2] + ["--to-claude"])  # without --project
+            self.assertEqual(status, 0, err)
+            name = memory.munge_cwd(str(real))
+            self.assertEqual(sorted(os.listdir(memory.CLAUDE_PROJECTS)), sorted([name, "project"]))
+            self.assertTrue((Path(memory.CLAUDE_PROJECTS) / name / "memory/codex_memory_sync.md").is_file())
+            (Path(memory.CLAUDE_PROJECTS) / "-0-sorts-first/memory").mkdir(parents=True)
+            self.assertEqual(memory.memory_dirs()[0][0], name)
+            # A home on a mapped Windows drive stays as written.
+            fake = types.SimpleNamespace(**dict(vars(os), name="nt"))
+            with mock.patch.object(memory, "os", fake):
+                self.assertEqual(memory.home_project(), memory.munge_cwd(str(link)))
 
 
 if __name__ == "__main__":
