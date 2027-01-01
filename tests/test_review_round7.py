@@ -1,11 +1,14 @@
 """Regressions for the seventh adversarial review round."""
 import isolation  # noqa: F401  (first: keeps tests off the real state and config)
 import contextlib
+import io
 import json
 import os
 import shutil
 import sqlite3
+import sys
 import time
+import types
 import unittest
 from argparse import Namespace
 from pathlib import Path
@@ -13,7 +16,7 @@ from unittest import mock
 
 from test_sync import IDS, Workspace
 from test_review_round import CliWorkspace, settle
-from test_review_round2 import compress
+from test_review_round2 import compress, zstd_compress
 from test_review_round6 import grow_codex, strip_provenance
 from agent_session_sync import cli
 from agent_session_sync import engine as engine_module
@@ -172,6 +175,22 @@ class ForksAndSideChats(Workspace):
         with mock.patch.object(cli, "zstd_first_line", side_effect=SyncError("no zstd decoder")), \
                 mock.patch.object(cli, "zstd_available", return_value=False):  # nobody can tell
             self.assertTrue(self.used())
+
+    def test_a_compressed_fork_split_across_frames_keeps_its_parent(self):
+        """A rollout can be several zstd frames, and the first can end within the first record."""
+        fork_id = "01a1de7d-cade-79fc-92c2-000000000006"
+        fork = self.rollout.with_name("rollout-2026-11-20T11-00-00-" + fork_id + ".jsonl.zst")
+        record = (json.dumps({"type": "session_meta", "payload": {"id": fork_id, "history_base": {"thread_id": self.native_id}}}) + "\n").encode("utf-8")
+        cut = record.index(b"history_base")
+
+        def stream_reader(stream, read_across_frames=False):  # the zstandard package stops after a frame unless told otherwise
+            return io.BytesIO(record if read_across_frames else record[:cut])
+        package = types.SimpleNamespace(ZstdError=RuntimeError, ZstdDecompressor=lambda: types.SimpleNamespace(stream_reader=stream_reader))
+        fork.write_bytes(b"two frames")
+        with mock.patch.dict(sys.modules, {"compression": None, "compression.zstd": None, "zstandard": package}):
+            self.assertTrue(self.used())
+        fork.write_bytes(zstd_compress(record[:cut]) + zstd_compress(record[cut:]))
+        self.assertTrue(self.used())  # with the decoder there is
 
 
 class TornRecoveryChargesRealWork(Workspace):
