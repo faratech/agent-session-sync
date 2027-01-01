@@ -1,11 +1,13 @@
 """Updates from this project's releases on GitHub: `update`, and the daily check of an installed sync.
 
 A scheduled or hook-started sync looks for a newer release once a day, after everything else it does,
-and runs that release's own installer. Only a copy the installer manages is updated this way: a checkout
-is the developer's, and uv and pipx keep their own. "auto_update": false in the configuration turns it off,
-and a version chosen with --ref stays until another one is installed.
+and runs that release's own installer, if the maintainer's signature covers it: see manifest(). Only a copy
+the installer manages is updated this way: a checkout is the developer's, and uv and pipx keep their own.
+"auto_update": false in the configuration turns it off, and a version chosen with --ref stays until another
+one is installed.
 """
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -13,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 
 from . import __version__
@@ -20,6 +23,7 @@ from .io import SyncError, atomic_write, json_bytes
 
 REPO = "faratech/agent-session-sync"
 API = "https://api.github.com/repos/" + REPO
+DOWNLOADS = "https://github.com/" + REPO + "/releases/download"
 STATE = "self-update.json"
 PINNED = "pinned"  # in the installed copy, whatever replaces it: the ref the user chose it by (see install.py)
 CHECK_SECONDS = 86400
@@ -27,6 +31,20 @@ RETRY_SECONDS = 3600  # after a check that got no answer: this machine may be of
 INSTALL_SECONDS = 3600  # longer than every step of the installer together
 DOWNLOAD_BYTES = 1 << 24
 TRY_LATER = 75  # see install.py
+# The public keys that releases are signed with: RSA moduli, for the exponent 65537. The private ones are not on GitHub:
+# whoever takes over the repository, its workflows or the connection still cannot make a copy run their code.
+KEYS = (
+    int("b44e678463ceaa2839a73f6ee37b88f1a8f1c7520ca013f7363d2964cceb395e808bf02760f3c11eb0695c7b2d27cf357ac950e7bbdcb46793d8e01b59133790"
+        "f0c05d9c8fef304e524e96cf4b3ef34eb85530d35fb366b8ce5bce91d8ebc1c6c0e490737e75b2217cb00a810b63065a8cd701f13face79de7947e2d6360cf48"
+        "8844df0dc8db3ac543da98f63268623cf83f5e030ce49a061bccc44d6ad15b8aa12c468a72a08029ac3070c9034431fc8bbca775a6650e2253f635b5ec2c4c38"
+        "1bc521f1c325f6d236e3487c673e583c2a292f5999a56e92d510acb78c8d484aa3526ac9ae443ed7ecd3f7580757a6b1e9061b519581c4388fcd752899b32125"
+        "f11381ff7fd3a9b29a2b2096f56c61bb0835220731b2a756f01169efe46244a0926d6139649460ff993bfc965e6c35ed0d9e4f14da1d36e6cb23b78e4fc39ec3"
+        "fdc77810c42ee9c2f51ed534b685d2d9ffb39dd02cc646bea6152654807834dceed46260f4f112b2033c2e3dbb68d3d924934177107d2be799682b547a8ae393", 16),
+)
+
+
+class Unsigned(SyncError):
+    """A download that is not a release of this project."""
 
 
 def number(version):
@@ -75,14 +93,46 @@ def latest(timeout=60):
     return ".".join(map(str, found)), release["tag_name"]
 
 
-@contextlib.contextmanager
-def installer(ref, timeout=60):
-    """The published installer at one commit: (its command line so far, the commit ref names)."""
-    import urllib.parse
+# KEYS, signed() and manifest() are also in install.py, which has to work alone.
+def signed(data, signatures):
+    """Whether one of the signatures, in hexadecimal and one a line, is of data and by one of KEYS (RSA, PKCS #1 v1.5,
+    SHA-256). The whole block is compared with the only right one: reading the digest out of it lets forged ones pass."""
+    digest = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(data).digest()
+    for key in KEYS:
+        block = b"\0\1" + b"\xff" * ((key.bit_length() + 7) // 8 - 3 - len(digest)) + b"\0" + digest
+        for signature in signatures.split()[:8]:
+            if re.fullmatch(rb"[0-9a-f]{1,2048}", signature) and pow(int(signature, 16), 65537, key) == int.from_bytes(block, "big"):
+                return True
+    return False
+
+
+def manifest(tag, timeout):
+    """The files of a release and their SHA-256, as its maintainer signed them (see docs/releasing.md)."""
+    url = "{}/{}/release.json".format(DOWNLOADS, urllib.parse.quote(tag, safe=""))
     try:
+        data, signatures = fetch(url, timeout), fetch(url + ".sig", timeout)
+    except OSError as exc:
+        if getattr(exc, "code", None) == 404:
+            raise Unsigned("{} is not a signed release".format(tag))
+        raise
+    if not signed(data, signatures):
+        raise Unsigned("the signature of {} is not by this project".format(tag))
+    release = json.loads(data.decode("utf-8"))
+    if (release["repository"], "v" + release["version"]) != (REPO, tag):
+        raise Unsigned("what is signed as {} is {} {}".format(tag, release["repository"], release["version"]))
+    return release["files"]
+
+
+@contextlib.contextmanager
+def installer(ref, timeout=60, unsigned=False):
+    """The published installer of a signed release, or with unsigned at any ref: (its command line so far, the commit ref names)."""
+    try:
+        expected = None if unsigned else manifest(ref, timeout)["install.py"]
         sha = ref if re.fullmatch(r"[0-9a-f]{40}", ref) else json.loads(
             fetch("{}/commits/{}".format(API, urllib.parse.quote(ref, safe="/")), timeout).decode("utf-8"))["sha"]
         source = fetch("https://raw.githubusercontent.com/{}/{}/install.py".format(REPO, sha), timeout)
+        if not unsigned and hashlib.sha256(source).hexdigest() != expected:
+            raise Unsigned("the installer of {} is not the one that was signed".format(ref))
         compile(source, "install.py", "exec")
     except (OSError, ValueError, KeyError, TypeError, SyntaxError) as exc:
         raise SyncError("cannot fetch the installer for {}: {}".format(ref, exc))
@@ -91,7 +141,8 @@ def installer(ref, timeout=60):
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "install.py"
         path.write_bytes(source)
-        yield [console_python(), str(path), "--ref", sha], sha
+        # The tag of a release, so that the installer takes no other one. Those before 2.5.0 check nothing and do not know --unsigned.
+        yield [console_python(), str(path), "--ref", sha if unsigned else ref] + ["--unsigned"] * (unsigned and b'"--unsigned"' in source), sha
 
 
 def console_python():
@@ -183,6 +234,9 @@ def self_update(directory, managed_prefix):
                 # In the state directory: the one this sync started in can be gone, or a project's.
                 process = captured(command + ["--unattended", __version__, "--prefix", str(prefix), "--state-dir", str(directory)],
                                    cwd=str(directory), timeout=INSTALL_SECONDS)
+        except Unsigned as exc:  # not for the next hour, and not silently
+            save(error="update to {}: refused: {}".format(version, exc))
+            return print("agent-session-sync: " + state["error"], file=sys.stderr)
         except (SyncError, OSError) as exc:
             return save(next=now + RETRY_SECONDS, error=str(exc))
         except subprocess.TimeoutExpired:

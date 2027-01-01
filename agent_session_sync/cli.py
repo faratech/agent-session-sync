@@ -102,7 +102,8 @@ def parser():
     subs.add_parser("clean-imports", parents=[common],
                     help="remove unused imports of conversations that sync leaves out now (see --dry-run)")
     command = subs.add_parser("update", parents=[common], help="update this install to the newest release and refresh its automation")
-    command.add_argument("--ref", default=None, help="tag, branch or commit to install instead; main is the development version")
+    command.add_argument("--ref", default=None, help="tag of the release to install instead; with --unsigned, any branch, tag or commit")
+    command.add_argument("--unsigned", action="store_true", help="install a --ref that is not a signed release, such as main, the development version")
     command.add_argument("--check", action="store_true", help="only say whether a newer release exists")
     command.add_argument("--memories", action="store_true", help=argparse.SUPPRESS)
     command = subs.add_parser("hook", parents=[common], help="internal lifecycle handler")
@@ -1146,6 +1147,10 @@ def update(args):
                         "with `agent-session-sync install --memories`")
     if args.check and args.ref:
         raise SyncError("--check looks up the newest release; it takes no --ref")
+    if args.unsigned and not args.ref:
+        raise SyncError("--unsigned needs --ref")
+    if args.ref and not args.unsigned and not re.match(r"v\d", args.ref):
+        raise SyncError("{} is not the tag of a release, so it is not signed; add --unsigned to install it all the same".format(args.ref))
     ref, prefix = args.ref, managed_prefix()
     if ref is None:
         version, ref = releases.latest()
@@ -1158,13 +1163,13 @@ def update(args):
         if not newer and releases.number(version) != releases.number(__version__):
             if prefix and not args.dry_run and releases.pinned(prefix):
                 (prefix / "current" / releases.PINNED).unlink()
-            message = "agent-session-sync {} is newer than the newest release, {}; nothing was installed. `--ref main` installs the " \
+            message = "agent-session-sync {} is newer than the newest release, {}; nothing was installed. `--ref main --unsigned` installs the " \
                       "development version, `--ref {}` this release.".format(__version__, version, ref)
             emit({"ref": ref, "commit": None, "dry_run": args.dry_run, "status": 0, "output": [message]} if args.json else message, args)
             return 0
     # The installer gets a commit. This names what the user chose, for the note in the installed copy.
     environment = dict(os.environ, AGENT_SESSION_SYNC_PIN=args.ref or "")
-    with releases.installer(ref) as (command, sha):
+    with releases.installer(ref, unsigned=args.unsigned) as (command, sha):
         if getattr(args, "state_dir", None):
             command += ["--state-dir", str(Path(args.state_dir).expanduser().absolute())]
         if prefix:

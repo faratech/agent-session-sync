@@ -20,7 +20,7 @@ agent-session-sync --install
 The installer needs only Python 3.8+. It installs a managed copy under
 `~/.local/share/agent-session-sync` with launchers in `~/.local/bin` (on Windows,
 `%LOCALAPPDATA%\agent-session-sync` with `.cmd` launchers in its `bin`), pinned to
-one commit (`--ref TAG|BRANCH|SHA`, default the newest release). It [updates
+one commit (`--ref TAG`, default the newest release). It [updates
 itself](#automatic-updates) unless you chose a tag or branch.
 When agent-session-sync is already a uv or pipx tool, it upgrades that tool instead.
 Alternatively `uv tool install .` or `pipx install .` from a checkout, or run the
@@ -40,7 +40,8 @@ agent-session-sync update --check        # only say whether a newer release exis
 ```
 
 Both install the newest [release](https://github.com/faratech/agent-session-sync/releases);
-`--ref main` installs the development version instead.
+`--ref main --unsigned` installs the development version instead. Both refuse anything
+that is not a [signed release](#signed-releases) unless you add `--unsigned`.
 
 The installer detects the automation already in place (v1 or v2 cron lines,
 scheduled tasks, harness hooks, the memory companion) and re-points exactly that
@@ -64,7 +65,8 @@ A managed install, which is what the installer makes, keeps itself up to date. O
 day, a scheduled or hook-started sync asks GitHub for the newest release when it is
 done. If that is newer, it runs the release's installer:
 
-- only a published release with a higher version is installed, pinned to its commit;
+- only a published release with a higher version and a valid
+  [signature](#signed-releases) is installed;
 - the new version must start here and accept your configuration before it takes the
   place of the old one;
 - only the program is replaced. Hooks and the schedule stay exactly as they are; if a
@@ -79,6 +81,26 @@ one, as `agent-session-sync update` does. Two exceptions do not count as a choic
 commit hash given to the installer, and `update --ref` typed in release 2.4.0, which does
 not pass it on; from there use the installer with a tag. Checkouts and uv or pipx tools
 never update themselves; run `agent-session-sync update` for those tools.
+
+### Signed releases
+
+Since 2.5.0 each release carries a list of its files, `release.json`, signed with a key that
+is not on GitHub. `update`, the daily check and the installer have the public key. They check
+the signature, and every file against the list, before they run anything they downloaded. So
+someone who takes over the repository or its workflows, or who reads and changes the
+connection, cannot make an installed copy run their code. A refused release changes nothing;
+`sync.log` and `agent-session-sync doctor` name the reason.
+
+What this does not cover:
+
+- the first `install.py` you download, and the update from 2.4.1 or earlier, which checks
+  nothing. Both rely on GitHub and the connection;
+- `--unsigned`, which installs any branch, tag or commit, such as `main` or a release before
+  2.5.0, on the same terms.
+
+Each list also has a GitHub build attestation, which you can check with
+`gh attestation verify release.json --repo faratech/agent-session-sync`.
+[docs/releasing.md](docs/releasing.md) describes how releases are signed.
 
 ### What an installation adds
 

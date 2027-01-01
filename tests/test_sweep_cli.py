@@ -1,6 +1,7 @@
 """Regressions for the 2026-10-30 sweep: CLI contracts."""
 import isolation  # noqa: F401  (first: keeps tests off the real state and config)
 import contextlib
+import hashlib
 import http.client
 import importlib.util
 import io
@@ -66,16 +67,16 @@ class SweepCliTests(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", urlopen), \
              mock.patch.object(cli.subprocess, "run", return_value=completed) as run, \
              mock.patch.object(cli.subprocess, "call", side_effect=AssertionError("inherits stdout")):
-            status, out, _ = self.run_main(self.prefix + ["--json", "update", "--ref", SHA])
+            status, out, _ = self.run_main(self.prefix + ["--json", "update", "--unsigned", "--ref", SHA])
             self.assertEqual(status, 0)
             document = json.loads(out)
             self.assertEqual((document["commit"], document["status"]), (SHA, 0))
             self.assertIn("agent-session-sync 9.9.9 is installed.", document["output"])
-            status, out, err = self.run_main(self.prefix + ["update", "--quiet", "--ref", SHA])
+            status, out, err = self.run_main(self.prefix + ["update", "--unsigned", "--quiet", "--ref", SHA])
             self.assertEqual((status, out, err), (0, "", ""))
             self.assertIn("--ref", run.call_args[0][0])
             run.return_value = subprocess.CompletedProcess([], 3, "install step failed\n", None)
-            status, out, err = self.run_main(self.prefix + ["update", "--quiet", "--ref", SHA])
+            status, out, err = self.run_main(self.prefix + ["update", "--unsigned", "--quiet", "--ref", SHA])
             self.assertEqual((status, out), (3, ""))
             self.assertIn("install step failed", err)
 
@@ -87,7 +88,7 @@ class SweepCliTests(unittest.TestCase):
             with mock.patch.object(cli, "__file__", str(root / "agent_session_sync/cli.py")), \
                  mock.patch("urllib.request.urlopen", lambda request, timeout=None: FakeResponse(b'"""agent-session-sync installer"""')), \
                  mock.patch.object(cli.subprocess, "call", return_value=0) as call:
-                self.assertEqual(self.run_main(self.prefix + ["update", "--ref", SHA])[0], 0)
+                self.assertEqual(self.run_main(self.prefix + ["update", "--unsigned", "--ref", SHA])[0], 0)
             return call.call_args[0][0]
         def staged(name):
             root = self.base.resolve() / name
@@ -117,11 +118,13 @@ class SweepCliTests(unittest.TestCase):
                 asked.append(request.full_url.split("/", 3)[3])
                 return FakeResponse(json.dumps({"tag_name": tag}).encode() if asked[-1].endswith("latest") else
                                     json.dumps({"sha": SHA}).encode() if "/commits/" in asked[-1] else installer)
-            with self.subTest(tag), mock.patch("urllib.request.urlopen", urlopen), mock.patch.object(cli.subprocess, "call", return_value=0) as call:
+            with self.subTest(tag), mock.patch("urllib.request.urlopen", urlopen), mock.patch.object(cli.subprocess, "call", return_value=0) as call, \
+                 mock.patch.object(releases, "manifest", return_value={"install.py": hashlib.sha256(installer).hexdigest()}) as manifest:
                 code, out, _ = self.run_main(self.prefix + ["update"])
                 self.assertEqual((code, call.call_count), (status, runs))
                 if runs:  # the same version is installed again, which repairs an install
-                    self.assertIn(SHA, call.call_args[0][0])
+                    self.assertIn(tag, call.call_args[0][0])  # which the installer looks up again, and takes nothing else for it
+                    self.assertEqual(manifest.call_args[0][0], tag)
                     self.assertTrue(asked[1].endswith("/commits/" + tag), asked)
                 elif not status:
                     self.assertIn("nothing was installed", out)
@@ -150,7 +153,7 @@ class SweepCliTests(unittest.TestCase):
     def test_a_cut_off_installer_download_is_reported(self):
         for error in (http.client.IncompleteRead(b"x", 10), http.client.BadStatusLine("x")):
             with self.subTest(error=error), mock.patch("urllib.request.urlopen", side_effect=error):
-                status, out, _ = self.run_main(self.prefix + ["--json", "update", "--ref", SHA])
+                status, out, _ = self.run_main(self.prefix + ["--json", "update", "--unsigned", "--ref", SHA])
                 self.assertEqual(status, 1)
                 self.assertIn("cannot fetch the installer", json.loads(out)["error"])
 
@@ -161,7 +164,7 @@ class SweepCliTests(unittest.TestCase):
                 requested.append(request.selector)
                 raise OSError("no network")
             with self.subTest(ref=ref), mock.patch("urllib.request.urlopen", urlopen):
-                self.assertEqual(self.run_main(self.prefix + ["update", "--ref", ref])[0], 1)
+                self.assertEqual(self.run_main(self.prefix + ["update", "--unsigned", "--ref", ref])[0], 1)
                 self.assertEqual([p.split("/commits/")[1] for p in requested], [path])
 
     @unittest.skipIf(os.name == "nt", "uses a POSIX shell script as the harness")

@@ -1,27 +1,36 @@
 """An installed copy that updates itself from the releases on GitHub."""
 import isolation  # noqa: F401  (first: keeps tests off the real state and config)
 import contextlib
+import hashlib
+import importlib.util
+import inspect
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
+import signing
 from test_installer import FAKE_CRONTAB, ROOT, InPlace, installer
 from agent_session_sync import releases
 
 # Stands in for GitHub in every process of a test: it serves the files in $FAKE_GITHUB and logs each request.
 FAKE_GITHUB = """
-import io, os, urllib.request
+import io, os, urllib.error, urllib.request
 def urlopen(request, timeout=None):
     root, name = os.environ["FAKE_GITHUB"], request.full_url.split("://", 1)[1].replace("/", "_")
     with open(os.path.join(root, "requests"), "a") as log:
         log.write(name + chr(10))
+    if not os.path.exists(os.path.join(root, name)):
+        raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, None)
     with open(os.path.join(root, name), "rb") as stream:
         answer = io.BytesIO(stream.read())
     answer.headers = {}
@@ -41,27 +50,45 @@ class SelfUpdateTests(InPlace):
             stream.write(FAKE_GITHUB)
         (self.base / "bin/copilot").write_text("#!/bin/sh\necho 'copilot 1.0'\n")  # which cron does not find
         (self.base / "bin/copilot").chmod(0o755)
-        self.custom_install(self.state)
-        self.install("--managed")
         self.copilot = self.home / ".copilot/hooks/agent-session-sync.json"
         self.prefix = self.home / ".local/share/agent-session-sync"
+        self.custom_install(self.state)
+        self.install("--managed")
         self.version = installer.vet(ROOT)
+        self.script = self.base / "install.py"  # as downloaded: no checkout around it
+        self.script.write_bytes((ROOT / "install.py").read_bytes())
+        signing.trust(self.base)
 
-    def publish(self, version, change=None, **release):
-        """Make this checkout the release, with another version and change(its folder)."""
-        sha = "{:040x}".format(abs(hash(version)))
+    def install(self, *extra):
+        said = super().install(*extra)
+        signing.trust(self.prefix / "current")
+        return said
+
+    def commit(self, version):
+        return "{:040x}".format(abs(hash(version)))
+
+    def publish(self, version, change=None, tamper=None, **release):
+        """Make this checkout the release, with another version and change(its folder). What tamper(its folder)
+        does comes after the signature."""
+        sha = self.commit(version)
         tree = self.base / "trees" / ("repo-" + sha)
         tree.mkdir(parents=True)
         installer.stage_from(ROOT, tree)
         init = tree / "agent_session_sync/__init__.py"
         init.write_text(init.read_text().replace(self.version, version))
+        signing.trust(tree)
         if change:
             change(tree)
+        listed = signing.release(version, installer.contents(tree))
+        if tamper:
+            tamper(tree)
         packed = io.BytesIO()
         with tarfile.open(fileobj=packed, mode="w:gz") as archive:
             archive.add(str(tree), tree.name)
         api = "api.github.com_repos_faratech_agent-session-sync_"
-        for name, data in ((api + "releases_latest", json.dumps(dict({"tag_name": "v" + version}, **release)).encode()),
+        signed = "github.com_faratech_agent-session-sync_releases_download_v" + version + "_release.json"
+        for name, data in ((signed, listed), (signed + ".sig", signing.sign(listed)),
+                           (api + "releases_latest", json.dumps(dict({"tag_name": "v" + version}, **release)).encode()),
                            (api + "commits_v" + version, json.dumps({"sha": sha}).encode()),
                            ("raw.githubusercontent.com_faratech_agent-session-sync_{}_install.py".format(sha), (tree / "install.py").read_bytes()),
                            ("codeload.github.com_faratech_agent-session-sync_tar.gz_" + sha, packed.getvalue())):
@@ -127,7 +154,7 @@ class SelfUpdateTests(InPlace):
         self.assertEqual(said, "agent-session-sync: updated itself from {} to 99.1.0\n".format(self.version))
         self.assertEqual(self.everything(), before)
         self.assertEqual(sorted(p.name for p in self.prefix.iterdir()), ["current"])  # no stage or old copy left
-        self.assertEqual(len(self.requests()), 4)
+        self.assertEqual(len(self.requests()), 9)
         self.assertEqual(self.cron(), (0, ""))
         self.assertEqual(self.requests(), [])  # not due for a day
         self.due()
@@ -238,6 +265,121 @@ class SelfUpdateTests(InPlace):
                                 env=self.env, stdout=subprocess.PIPE, timeout=120)
         return result.returncode, result.stdout.decode()
 
+    def refused(self, reason, by_hand):
+        """A scheduled sync, and with by_hand also `update` and the installer, leave the installed copy and say why."""
+        before = self.everything(), (self.prefix / "current").stat().st_ino
+        latest = json.loads((self.site / "api.github.com_repos_faratech_agent-session-sync_releases_latest").read_text())["tag_name"]
+        self.due()
+        status, said = self.cron()
+        self.assertEqual(status, 0)
+        self.assertIn(reason, said)
+        self.assertIn("last error: update to " + latest[1:], self.doctor())
+        self.assertAlmostEqual(json.loads((self.state / "self-update.json").read_text())["next"], time.time() + 86400, delta=60)
+        for command in ([str(self.prefix / "current/agent-session-sync.py"), "update"], [str(self.script)], [str(self.script), "--dry-run"],
+                        [str(self.script), "--ref", self.commit(latest[1:])]) if by_hand else ():
+            with self.subTest(command=command[1:]):
+                result = subprocess.run([sys.executable] + command, env=self.env, cwd=str(self.base), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                if "update" in command:
+                    self.assertIn(reason, result.stdout.decode())
+                else:
+                    self.assertRegex(result.stdout.decode(), "refusing faratech/agent-session-sync@")
+        self.assertEqual(self.installed(), self.version)
+        self.assertEqual((self.everything(), (self.prefix / "current").stat().st_ino), before)
+        self.assertEqual(sorted(p.name for p in self.prefix.iterdir()), ["current"])
+        self.assertFalse((self.base / "ran").exists(), "downloaded code was run")
+
+    def evil(self, *names):
+        """Adds code that leaves a trace when it is run or imported to these files."""
+        def change(tree):
+            for name in names:
+                path = tree / name
+                path.parent.mkdir(exist_ok=True)
+                text = path.read_text() if path.exists() else ""
+                path.write_text(text + "\nopen({!r}, 'w').close()\n".format(str(self.base / "ran")))
+        return change
+
+    def test_a_release_changed_after_it_was_signed_is_refused_and_never_run(self):
+        self.cron()
+        for version, names, reason in (("99.1.0", ["install.py"], "the installer of v99.1.0 is not the one that was signed"),
+                                       ("99.2.0", ["agent_session_sync/__init__.py"], "agent_session_sync/__init__.py"),
+                                       ("99.3.0", ["agent_session_sync/json.py"], "agent_session_sync/json.py"),
+                                       ("99.4.0", ["agent_session_sync/json/__init__.py", "memory-sync.py"], "memory-sync.py")):
+            with self.subTest(version):
+                self.publish(version, tamper=self.evil(*names))
+                # An installer that was not touched refuses the rest itself.
+                result = subprocess.run([sys.executable, str(self.script), "--ref", "v" + version], env=self.env, cwd=str(self.base), stdout=subprocess.PIPE, timeout=60)
+                self.assertIn("it is not v{} as it was signed: {}".format(version, sorted(names)[0]), result.stdout.decode())
+                self.refused(reason, by_hand=version == "99.2.0")
+
+    def test_a_release_without_a_valid_signature_is_refused_and_never_run(self):
+        self.cron()
+        name = "github.com_faratech_agent-session-sync_releases_download_v{}_release.json"
+
+        def unsigned(version):
+            (self.site / (name.format(version) + ".sig")).unlink()
+
+        def other_key(version):
+            path = self.site / (name.format(version) + ".sig")
+            path.write_bytes(b"%x\n" % (int(path.read_bytes(), 16) ^ 1))
+
+        def replayed(version):  # the files of an earlier release, which was signed
+            for end in ("", ".sig"):
+                shutil.copy(str(self.site / (name.format("99.1.0") + end)), str(self.site / (name.format(version) + end)))
+
+        def other_project(version):
+            data = signing.release(version, installer.contents(self.base / "trees" / ("repo-" + self.commit(version))), "faratech/other")
+            (self.site / name.format(version)).write_bytes(data)
+            (self.site / (name.format(version) + ".sig")).write_bytes(signing.sign(data))
+        self.publish("99.1.0")
+        for version, change, reason in (("99.2.0", unsigned, "v99.2.0 is not a signed release"), ("99.3.0", other_key, "the signature of v99.3.0 is not by"),
+                                        ("99.4.0", replayed, "what is signed as v99.4.0 is faratech/agent-session-sync 99.1.0"),
+                                        ("99.5.0", other_project, "what is signed as v99.5.0 is faratech/other 99.5.0")):
+            with self.subTest(version):
+                self.publish(version, self.evil("install.py", "agent_session_sync/__init__.py"))
+                change(version)
+                self.refused(reason, by_hand=version == "99.4.0")
+
+    def test_an_older_signed_release_is_not_passed_off_as_a_newer_one(self):
+        self.publish("99.1.0")
+        self.publish("99.2.0")
+        api = "api.github.com_repos_faratech_agent-session-sync_commits_v"
+        shutil.copy(str(self.site / (api + "99.1.0")), str(self.site / (api + "99.2.0")))
+        raw = "raw.githubusercontent.com_faratech_agent-session-sync_{}_install.py"
+        self.assertEqual((self.site / raw.format(self.commit("99.1.0"))).read_bytes(), (self.site / raw.format(self.commit("99.2.0"))).read_bytes())
+        status, said = self.update()
+        self.assertEqual((status, self.installed()), (1, self.version), said)
+        self.assertIn("refusing faratech/agent-session-sync@v99.2.0: it contains v99.1.0", said)
+
+    def test_what_is_not_a_release_needs_the_word_of_the_user(self):
+        self.publish("99.1.0", tamper=lambda tree: (tree / "README.md").write_text("between two releases"))
+        api = "api.github.com_repos_faratech_agent-session-sync_commits_"
+        shutil.copy(str(self.site / (api + "v99.1.0")), str(self.site / (api + "main")))
+        scripts = [str(self.prefix / "current/agent-session-sync.py"), "update"], [str(self.script), "--managed"]
+        for script in scripts:
+            for options, reason in ((["--ref", "main"], "add --unsigned"), (["--unsigned"], "--unsigned needs --ref")):
+                with self.subTest(script=script, options=options):
+                    self.requests()
+                    result = subprocess.run([sys.executable] + script + options, env=self.env, cwd=str(self.base), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(reason.lower(), result.stdout.decode().lower())
+                    self.assertEqual((self.requests(), self.installed()), ([], self.version))
+        for script in scripts:
+            with self.subTest(script=script):
+                result = subprocess.run([sys.executable] + script + ["--ref", "main", "--unsigned"], env=self.env, cwd=str(self.base), stdout=subprocess.PIPE, timeout=120)
+                self.assertEqual((result.returncode, self.installed()), (0, "99.1.0"), result.stdout)
+                self.assertIn("stays at main", self.doctor())
+
+    def test_a_release_from_before_signatures_can_still_be_chosen(self):
+        def old(tree):  # its installer knows nothing of signatures
+            path = tree / "install.py"
+            path.write_text(path.read_text().replace('"--unsigned"', '"--other"').replace("args.unsigned", "True"))
+        self.publish("99.1.0", old)
+        (self.site / "github.com_faratech_agent-session-sync_releases_download_v99.1.0_release.json").unlink()
+        self.assertEqual((self.update("--ref", "v99.1.0")[0], self.installed()), (1, self.version))
+        status, said = self.update("--ref", "v99.1.0", "--unsigned")
+        self.assertEqual((status, self.installed()), (0, "99.1.0"), said)
+
     def test_a_version_the_user_chose_stays(self):
         self.publish("99.1.0")
         self.publish("99.2.0")
@@ -255,13 +397,10 @@ class SelfUpdateTests(InPlace):
     def test_a_version_chosen_with_the_installer_stays_as_well(self):
         self.publish("99.1.0")
         self.publish("99.2.0")
-        script = self.base / "install.py"
-        script.write_bytes((ROOT / "install.py").read_bytes())  # as downloaded: no checkout around it
-        commit = "{:040x}".format(abs(hash("99.1.0")))
         # `update` of 2.4.0 hands on a commit, whether or not its user typed a ref.
-        for ref, stays in (("v99.1.0", True), (commit, False)):
+        for ref, stays in (("v99.1.0", True), (self.commit("99.1.0"), False)):
             with self.subTest(ref=ref):
-                result = subprocess.run([sys.executable, str(script), "--ref", ref, "--managed"], env=self.env, cwd=str(self.base),
+                result = subprocess.run([sys.executable, str(self.script), "--ref", ref, "--managed"], env=self.env, cwd=str(self.base),
                                         stdout=subprocess.PIPE, timeout=120)
                 self.assertEqual((result.returncode, self.installed()), (0, "99.1.0"), result.stdout)
                 self.assertEqual(b"It stays at v99.1.0" in result.stdout, stays)
@@ -388,7 +527,7 @@ class SelfUpdateTests(InPlace):
         self.addCleanup(holder.stdout.close)
         holder.stdout.readline()
         self.publish("99.1.0")
-        update = subprocess.Popen([sys.executable, str(ROOT / "install.py"), "--ref", "v99.1.0", "--unattended", self.version, "--prefix", str(self.prefix),
+        update = subprocess.Popen([sys.executable, str(self.script), "--ref", "v99.1.0", "--unattended", self.version, "--prefix", str(self.prefix),
                                    "--state-dir", str(self.state)], env=self.env, cwd=str(self.base), stdout=subprocess.DEVNULL)
         with self.assertRaises(subprocess.TimeoutExpired):
             update.wait(3)
@@ -402,6 +541,127 @@ class SelfUpdateTests(InPlace):
         self.assertEqual(self.installed(), "99.1.0")
         self.assertFalse(self.crontab.exists())
         self.assertNotIn("agent-session-sync", (self.home / ".claude/settings.json").read_text())
+
+
+class SignatureTests(unittest.TestCase):
+    TEXT = b"agent-session-sync signature test\n"
+    # Made with the private key of the releases: openssl dgst -sha256 -sign signing-key.pem
+    SIGNATURE = (b"133a4ff2223168b584707c528793016894e9777a738810c3959fba05f353ae4731c22c94469aaa0e24273c464e1a5ed6d63bce5180d6fc0ecbb0e7ee924c74b9"
+                 b"2587149bef93dba8d120561f2e27e82d8507fb6ab493dbc8382a71ede50c38fd66a4e993853d39d0dd8035a393538b59bf3c1409850ff6237a79f13eb547ed75"
+                 b"44f34fd42ca0f208e2d6dae0985f531fcf4fb637944b0b56a1ef1d7c5a6e707e3cfd82925612a0f39d9c549b50b8896ec44a2ae6527883e87a313cde78ed3737"
+                 b"73aef91e5a4c2e351ffee66c97ac993cdebf997f15e39a95431fb0e27ebebe9ca5b99de3e5c71ee28ba42165e2df0373fc37f6ef76f09f1ab5bf5ca60bed72fe"
+                 b"68ca4ca8995c3c5e070eea4314550078eb23c04315f68d6ca58dc477b4f37f42210fdc2709410702e9e883e4e64f563a80aff569b5a2503e856a2e613ab56ed3"
+                 b"6adc584a3dd51305076f640b690f64f9c9d0dd4b6125ff239bfdcb8632d5faf2fb2d8cb6ee75450cc461440d6e62259236b162f49d9ede16f84cc5f07cc97b9b")
+
+    def test_the_key_of_the_releases(self):
+        other = signing.sign(self.TEXT)
+        for module in (releases, installer):
+            with self.subTest(module.__name__):
+                for signatures in (self.SIGNATURE, self.SIGNATURE + b"\n", other + self.SIGNATURE + b"\n"):
+                    self.assertTrue(module.signed(self.TEXT, signatures))
+                changed = b"0" + self.SIGNATURE[1:]
+                for data, signatures in ((self.TEXT + b" ", self.SIGNATURE), (self.TEXT, changed), (self.TEXT, other), (self.TEXT, b""), (self.TEXT, b"0"),
+                                         (self.TEXT, b"1"), (self.TEXT, b"-" + self.SIGNATURE), (self.TEXT, b"<html>"), (self.TEXT, b"\xff\n"),
+                                         (self.TEXT, self.SIGNATURE[:-2]), (self.TEXT, b"1\n" * 8 + self.SIGNATURE)):
+                    self.assertFalse(module.signed(data, signatures), signatures[:20])
+                with mock.patch.object(module, "KEYS", (signing.MODULUS,) + module.KEYS):  # while one key replaces another
+                    self.assertTrue(module.signed(self.TEXT, other) and module.signed(self.TEXT, self.SIGNATURE))
+
+    def test_a_block_with_anything_else_in_it_is_no_signature(self):
+        digest = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(self.TEXT).digest()
+        for block in (b"\0\1" + b"\xff" * 8 + b"\0" + digest + b"\0" * 66, b"\0\1" + b"\xff" * 73 + b"\0" + digest + b"x",
+                      b"\0\2" + b"\xff" * 74 + b"\0" + digest, b"\0\1" + b"\xff" * 74 + b"\0" + digest[:19] + b"\0" * 32, b"\0" * 96 + digest[19:]):
+            made = b"%x" % pow(int.from_bytes(block, "big"), signing.PRIVATE, signing.MODULUS)
+            for module in (releases, installer):
+                with self.subTest(block=block[:12]), mock.patch.object(module, "KEYS", (signing.MODULUS,)):
+                    self.assertTrue(module.signed(self.TEXT, signing.sign(self.TEXT)))
+                    self.assertFalse(module.signed(self.TEXT, made))
+
+    def test_the_updater_and_the_installer_check_the_same_way(self):
+        for name in ("signed", "manifest"):
+            self.assertEqual(inspect.getsource(getattr(releases, name)), inspect.getsource(getattr(installer, name)))
+        for name in ("KEYS", "REPO", "API", "DOWNLOADS"):
+            self.assertEqual(getattr(releases, name), getattr(installer, name))
+
+    def test_a_network_error_is_not_taken_for_a_missing_signature(self):
+        for module in (releases, installer):
+            for error in (OSError("no network"), urllib.error.HTTPError("u", 503, "busy", {}, None)):
+                with self.subTest(error=error), mock.patch.object(module, "fetch", side_effect=error), self.assertRaises(OSError):
+                    module.manifest("v1.0.0", 1)
+
+    def test_an_unattended_update_without_an_answer_about_the_signature_is_tried_again(self):
+        packed = io.BytesIO()
+        with tarfile.open(fileobj=packed, mode="w:gz") as archive:
+            archive.add(str(ROOT / "agent_session_sync"), "repo/agent_session_sync")
+
+        def fetch(url, timeout=60):
+            if url.startswith(installer.TARBALL):
+                return packed.getvalue()
+            raise OSError("no network")
+        for extra, status in (([], 1), (["--unattended", "2.4.0"], installer.TRY_LATER)):
+            with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()) as output, mock.patch.object(installer, "fetch", fetch):
+                self.assertEqual(installer.main(["--ref", "0" * 40, "--prefix", directory] + extra), status)
+                self.assertIn("cannot download", output.getvalue())
+
+
+@unittest.skipUnless(shutil.which("openssl") and shutil.which("git"), "signs with openssl what git has under a tag")
+class SignReleaseTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.base = Path(folder.name)
+        spec = importlib.util.spec_from_file_location("sign_release", str(ROOT / "tools/sign_release.py"))
+        self.tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.tool)
+        self.repo = self.base / "repo"
+        self.repo.mkdir()
+        installer.stage_from(ROOT, self.repo)
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests/test_x.py").write_text("")
+        self.tag = "v" + installer.vet(ROOT)
+        self.git("init", "-q")
+        self.git("add", ".")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "x")
+        self.git("tag", self.tag)
+        self.git("tag", "v0.0.1")
+        self.keys = []
+        for name in ("old.pem", "new.pem"):
+            subprocess.run(["openssl", "genrsa", "-out", str(self.base / name), "1024"], check=True, stderr=subprocess.DEVNULL)
+            modulus = subprocess.run(["openssl", "rsa", "-in", str(self.base / name), "-noout", "-modulus"], check=True, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL).stdout
+            self.keys.append(int(modulus.split(b"=")[1], 16))
+
+    def git(self, *words):
+        subprocess.run(["git", "-C", str(self.repo)] + list(words), check=True, stdout=subprocess.DEVNULL)
+
+    def run_tool(self, *words):
+        with mock.patch.object(self.tool, "ROOT", self.repo), contextlib.redirect_stdout(io.StringIO()):
+            return self.tool.main(list(words))
+
+    def test_a_release_is_signed_and_checked(self):
+        output = self.base / "out"
+        make = [self.tag, "--key", str(self.base / "old.pem"), "--output", str(output)]
+        with self.assertRaisesRegex(SystemExit, "a key that install.py knows"):
+            self.run_tool(*make)
+        self.assertFalse(output.exists())
+        with mock.patch.object(self.tool.installer, "KEYS", (self.keys[0],)):
+            (self.repo / "install.py").write_text("not committed")  # only what is tagged counts
+            self.assertEqual(self.run_tool(*make), 0)
+            self.assertEqual(self.run_tool(self.tag, "--check", str(output)), 0)
+            with self.assertRaisesRegex(SystemExit, "v0.0.1 contains version"):
+                self.run_tool("v0.0.1", "--check", str(output))
+            release = json.loads((output / "release.json").read_text())
+            self.assertEqual(release["files"]["install.py"], hashlib.sha256((ROOT / "install.py").read_bytes().replace(b"\r\n", b"\n")).hexdigest())
+            self.assertFalse([name for name in release["files"] if name.startswith("tests")])
+            # Two keys, for copies that know only one of them.
+            self.assertEqual(self.run_tool(*(make + ["--key", str(self.base / "new.pem")])), 0)
+        for key in self.keys:
+            with mock.patch.object(self.tool.installer, "KEYS", (key,)):
+                self.assertEqual(self.run_tool(self.tag, "--check", str(output)), 0)
+                (output / "release.json").write_bytes((output / "release.json").read_bytes() + b" ")
+                with self.assertRaisesRegex(SystemExit, "is not what"):
+                    self.run_tool(self.tag, "--check", str(output))
+                (output / "release.json").write_bytes((output / "release.json").read_bytes()[:-1])
 
 
 if __name__ == "__main__":
