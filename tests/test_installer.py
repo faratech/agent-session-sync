@@ -219,7 +219,7 @@ class DownloadTests(unittest.TestCase):
     def test_a_cut_off_download_fails_cleanly_and_leaves_nothing_behind(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()) as output, \
              mock.patch.object(installer, "fetch", side_effect=http.client.IncompleteRead(b"x", 10)):
-            for ref in ("main", "0" * 40):  # while resolving the ref, and while downloading the source
+            for ref in ("v9.9.9", "0" * 40):  # while resolving the ref, and while downloading the source
                 with self.subTest(ref=ref):
                     self.assertEqual(installer.main(["--ref", ref, "--prefix", directory]), 1)
                     self.assertIn("cannot download faratech/agent-session-sync@" + ref, output.getvalue())

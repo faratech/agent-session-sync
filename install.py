@@ -7,6 +7,7 @@
 Only Python 3.8+ is required. The installer
 
 1. fetches the newest release, or the given ref, pinned to one commit (or uses --source),
+   and checks that it is, file by file, a release this project signed (or takes --unsigned),
 2. installs it into a stable managed location -- or, when agent-session-sync
    is already a uv or pipx tool, upgrades that tool instead,
 3. detects the automation already in place (v1 or v2 cron lines, scheduled
@@ -18,6 +19,7 @@ Machines that only use the CLI get new code and no new automation.
 """
 import argparse
 import contextlib
+import hashlib
 import http.client
 import io
 import json
@@ -39,6 +41,7 @@ from pathlib import Path, PureWindowsPath
 REPO = "faratech/agent-session-sync"
 API = "https://api.github.com/repos/" + REPO
 TARBALL = "https://codeload.github.com/" + REPO + "/tar.gz/"
+DOWNLOADS = "https://github.com/" + REPO + "/releases/download"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 WINDOWS = os.name == "nt"
 
@@ -47,6 +50,20 @@ class Later(OSError):
     """Nothing is wrong, but it cannot be done now."""
 
 
+class Unsigned(Exception):
+    """A download that is not a release of this project."""
+
+
+# The public keys that releases are signed with: RSA moduli, for the exponent 65537. The private ones are not on GitHub:
+# whoever takes over the repository, its workflows or the connection still cannot make a copy run their code.
+KEYS = (
+    int("b44e678463ceaa2839a73f6ee37b88f1a8f1c7520ca013f7363d2964cceb395e808bf02760f3c11eb0695c7b2d27cf357ac950e7bbdcb46793d8e01b59133790"
+        "f0c05d9c8fef304e524e96cf4b3ef34eb85530d35fb366b8ce5bce91d8ebc1c6c0e490737e75b2217cb00a810b63065a8cd701f13face79de7947e2d6360cf48"
+        "8844df0dc8db3ac543da98f63268623cf83f5e030ce49a061bccc44d6ad15b8aa12c468a72a08029ac3070c9034431fc8bbca775a6650e2253f635b5ec2c4c38"
+        "1bc521f1c325f6d236e3487c673e583c2a292f5999a56e92d510acb78c8d484aa3526ac9ae443ed7ecd3f7580757a6b1e9061b519581c4388fcd752899b32125"
+        "f11381ff7fd3a9b29a2b2096f56c61bb0835220731b2a756f01169efe46244a0926d6139649460ff993bfc965e6c35ed0d9e4f14da1d36e6cb23b78e4fc39ec3"
+        "fdc77810c42ee9c2f51ed534b685d2d9ffb39dd02cc646bea6152654807834dceed46260f4f112b2033c2e3dbb68d3d924934177107d2be799682b547a8ae393", 16),
+)
 DOWNLOAD_BYTES = 64 << 20
 TRY_LATER = 75  # the exit status of an unattended update that got no download, or no moment without a sync
 
@@ -91,6 +108,36 @@ def newest_release():
     return tag
 
 
+# signed() and manifest() are also in agent_session_sync/releases.py: this file has to work alone.
+def signed(data, signatures):
+    """Whether one of the signatures, in hexadecimal and one a line, is of data and by one of KEYS (RSA, PKCS #1 v1.5,
+    SHA-256). The whole block is compared with the only right one: reading the digest out of it lets forged ones pass."""
+    digest = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(data).digest()
+    for key in KEYS:
+        block = b"\0\1" + b"\xff" * ((key.bit_length() + 7) // 8 - 3 - len(digest)) + b"\0" + digest
+        for signature in signatures.split()[:8]:
+            if re.fullmatch(rb"[0-9a-f]{1,2048}", signature) and pow(int(signature, 16), 65537, key) == int.from_bytes(block, "big"):
+                return True
+    return False
+
+
+def manifest(tag, timeout):
+    """The files of a release and their SHA-256, as its maintainer signed them (see docs/releasing.md)."""
+    url = "{}/{}/release.json".format(DOWNLOADS, urllib.parse.quote(tag, safe=""))
+    try:
+        data, signatures = fetch(url, timeout), fetch(url + ".sig", timeout)
+    except OSError as exc:
+        if getattr(exc, "code", None) == 404:
+            raise Unsigned("{} is not a signed release".format(tag))
+        raise
+    if not signed(data, signatures):
+        raise Unsigned("the signature of {} is not by this project".format(tag))
+    release = json.loads(data.decode("utf-8"))
+    if (release["repository"], "v" + release["version"]) != (REPO, tag):
+        raise Unsigned("what is signed as {} is {} {}".format(tag, release["repository"], release["version"]))
+    return release["files"]
+
+
 def extract(data, destination):
     """Unpack a GitHub tarball, refusing links and paths outside the tree."""
     destination = Path(destination)
@@ -132,6 +179,24 @@ def stage_from(source, destination):
     for name in ("agent-session-sync.py", "memory-sync.py", "install.py", "pyproject.toml", "README.md", "LICENSE"):
         if (source / name).is_file():
             shutil.copy2(str(source / name), str(destination / name))
+
+
+def contents(tree):
+    """Every file of a tree and its SHA-256."""
+    return {path.relative_to(str(tree)).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest() for path in Path(tree).rglob("*") if path.is_file()}
+
+
+def verify(tree, ref):
+    """Refuse a downloaded tree, before any of it runs, that is not the signed release it says it is.
+
+    A commit can be given for a release: `update` of 2.4.1 and earlier hands on only that."""
+    tag = "v" + declared_version(tree)
+    if tag != ref and not SHA.match(ref):
+        raise Unsigned("it contains " + tag)
+    expected, found = manifest(tag, 60), contents(tree)
+    different = sorted(name for name in set(expected) | set(found) if expected.get(name) != found.get(name))
+    if different:
+        raise Unsigned("it is not {} as it was signed: {}".format(tag, ", ".join(different[:5])))
 
 
 def vet(tree):
@@ -575,7 +640,8 @@ def create_staging(prefix):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Install or update agent-session-sync and its existing automation.")
-    parser.add_argument("--ref", default=None, help="branch, tag, or commit to install (default: the newest release)")
+    parser.add_argument("--ref", default=None, help="tag of the release to install (default: the newest); with --unsigned, any branch, tag or commit")
+    parser.add_argument("--unsigned", action="store_true", help="install a --ref that is not a signed release, on the word of GitHub and the connection")
     parser.add_argument("--source", help="install from this checkout instead of downloading")
     parser.add_argument("--prefix", help="managed install location (default: {})".format(str(data_home()).replace("%", "%%")))
     parser.add_argument("--state-dir", help="state directory of the existing automation")
@@ -586,6 +652,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if sys.version_info < (3, 8):
         say("agent-session-sync needs Python 3.8 or newer")
+        return 1
+    if args.unsigned and not args.ref:
+        parser.error("--unsigned needs --ref")
+    if args.ref and not args.unsigned and not args.source and not re.match(r"v\d", args.ref) and not SHA.match(args.ref):
+        say("{} is not a release, so it is not signed; nothing was changed. Add --unsigned to install it all the same.".format(args.ref))
         return 1
     here = Path(__file__).resolve().parent if "__file__" in globals() and Path(__file__).is_file() else None
     if args.source is None and args.ref is None and here and (here / "agent_session_sync/cli.py").is_file():
@@ -615,6 +686,11 @@ def main(argv=None):
                     stage_from(unpacked, staged)
                 finally:
                     shutil.rmtree(str(unpacked), ignore_errors=True)
+                if not args.unsigned:
+                    verify(staged, ref)
+            except Unsigned as exc:
+                say("refusing {}@{}: {}".format(REPO, ref, exc))
+                return 1
             except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError, EOFError, tarfile.TarError, zlib.error) as exc:
                 say("cannot download {}@{}: {}".format(REPO, ref, exc))
                 return TRY_LATER if args.unattended else 1
